@@ -13,6 +13,12 @@ import type {
   StockItem,
 } from '../types/billing.ts';
 import { fmtD, money, today } from '../utils/billing.ts';
+import {
+  deleteCloudinaryImage,
+  formatBytes,
+  getOptimizedCloudinaryUrl,
+  uploadImageToCloudinary,
+} from '../utils/cloudinary.ts';
 import { dayOrdinal, parseYmd } from '../utils/salary.ts';
 import { getAuth, hashPin, saveAuth } from '../utils/storage.ts';
 import { Icon } from './Icon.tsx';
@@ -33,7 +39,7 @@ interface ActionModalsProps {
   onPayClick: (invoiceId: string, upiUri: string) => void;
   onSaveExpense: (e: Omit<Expense, 'id'>) => void;
   onSaveProduct: (p: Product, idx?: number) => void;
-  onSaveDesign: (d: Omit<DesignFile, 'id' | 'date'>) => void;
+  onSaveDesign: (d: Omit<DesignFile, 'id' | 'date'>, editId?: number) => void;
   onSavePurchase: (p: Omit<Purchase, 'id'>) => void;
   onSaveStock: (s: StockItem, idx?: number) => void;
   onSaveStaff: (s: StaffMember, idx?: number) => void;
@@ -98,11 +104,25 @@ export const ActionModals: React.FC<ActionModalsProps> = ({
   const [pUnit, setPUnit] = useState(existingProd?.unit || 'Sq.ft');
   const [pRate, setPRate] = useState(existingProd?.rate != null ? String(existingProd.rate) : '');
 
-  const [dName, setDName] = useState('');
-  const [dCust, setDCust] = useState('');
-  const [dJob, setDJob] = useState('');
-  const [dStat, setDStat] = useState<QuoteStatus>('Draft');
-  const [dNotes, setDNotes] = useState('');
+  const existingDesign =
+    modal.type === 'design' && modal.id != null
+      ? state.designs.find((x) => x.id === modal.id)
+      : undefined;
+
+  const [dName, setDName] = useState(existingDesign?.name || '');
+  const [dCust, setDCust] = useState(existingDesign?.customer || '');
+  const [dJob, setDJob] = useState(existingDesign?.job || '');
+  const [dStat, setDStat] = useState<QuoteStatus>(existingDesign?.status || 'Draft');
+  const [dNotes, setDNotes] = useState(existingDesign?.notes || '');
+  const [dImageUrl, setDImageUrl] = useState(existingDesign?.imageUrl || '');
+  const [dPublicId, setDPublicId] = useState(existingDesign?.publicId || '');
+  const [dWidth, setDWidth] = useState(existingDesign?.imageWidth || 0);
+  const [dHeight, setDHeight] = useState(existingDesign?.imageHeight || 0);
+  const [dFormat, setDFormat] = useState(existingDesign?.imageFormat || '');
+  const [dBytes, setDBytes] = useState(existingDesign?.bytes || 0);
+  const [dUploading, setDUploading] = useState(false);
+  const [dUploadErr, setDUploadErr] = useState('');
+  const [dUploadOk, setDUploadOk] = useState('');
 
   const [uDate, setUDate] = useState(today());
   const [uSupp, setUSupp] = useState('');
@@ -138,7 +158,7 @@ export const ActionModals: React.FC<ActionModalsProps> = ({
     payment: 'Receive Payment',
     expense: 'Add Expense',
     product: modal.type === 'product' && modal.idx != null ? 'Edit Product' : 'Add Product / Service',
-    design: 'Add Design File',
+    design: modal.type === 'design' && modal.id != null ? 'Edit / Replace Design File' : 'Add Design File',
     purchase: 'Add Purchase',
     stock: modal.type === 'stock' && modal.idx != null ? 'Edit Stock Item' : 'Add Stock Item',
     staff: modal.type === 'staff' && modal.idx != null ? 'Edit Staff' : 'Add Staff',
@@ -538,7 +558,12 @@ export const ActionModals: React.FC<ActionModalsProps> = ({
               </div>
               <div className="f">
                 <label htmlFor="dc">Customer</label>
-                <input id="dc" value={dCust} onChange={(e) => setDCust(e.target.value)} />
+                <input id="dc" list="clist_design" value={dCust} onChange={(e) => setDCust(e.target.value)} />
+                <datalist id="clist_design">
+                  {state.customers.map((c) => (
+                    <option key={c.name} value={c.name} />
+                  ))}
+                </datalist>
               </div>
               <div className="f">
                 <label htmlFor="dj">Job ID (optional)</label>
@@ -557,6 +582,142 @@ export const ActionModals: React.FC<ActionModalsProps> = ({
                 </select>
               </div>
               <div className="f full">
+                <label htmlFor="df_file">Artwork Image (Cloudinary · JPG, PNG, WebP, GIF up to 10 MB)</label>
+                <div className="design-upload-box">
+                  {dImageUrl ? (
+                    <div className="design-upload-preview">
+                      <img
+                        src={getOptimizedCloudinaryUrl(dImageUrl, { width: 420, crop: 'limit' }) || dImageUrl}
+                        alt={dName || 'Design preview'}
+                      />
+                      <div className="design-upload-meta">
+                        <div>
+                          <b>Uploaded Artwork</b>
+                          {(dWidth > 0 || dFormat || dBytes > 0) && (
+                            <small className="mut block">
+                              {[
+                                dWidth && dHeight ? `${dWidth} × ${dHeight}px` : '',
+                                dFormat ? dFormat.toUpperCase() : '',
+                                formatBytes(dBytes),
+                              ]
+                                .filter(Boolean)
+                                .join(' · ')}
+                            </small>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          <label className="btn s cursor-pointer">
+                            {dUploading ? 'Uploading...' : 'Replace Image'}
+                            <input
+                              id="df_file"
+                              type="file"
+                              accept="image/jpeg,image/png,image/webp,image/gif"
+                              className="hidden"
+                              disabled={dUploading}
+                              onChange={async (e) => {
+                                const file = e.target.files?.[0];
+                                e.target.value = '';
+                                if (!file) return;
+                                setDUploadErr('');
+                                setDUploadOk('');
+                                setDUploading(true);
+                                const prevTempPublicId =
+                                  dPublicId && dPublicId !== existingDesign?.publicId ? dPublicId : '';
+                                try {
+                                  const uploaded = await uploadImageToCloudinary(file, 'designs');
+                                  if (prevTempPublicId) {
+                                    void deleteCloudinaryImage(prevTempPublicId);
+                                  }
+                                  if (!dName.trim()) setDName(file.name);
+                                  setDImageUrl(uploaded.secureUrl);
+                                  setDPublicId(uploaded.publicId);
+                                  setDWidth(uploaded.width);
+                                  setDHeight(uploaded.height);
+                                  setDFormat(uploaded.format);
+                                  setDBytes(uploaded.bytes);
+                                  setDUploadOk('Artwork uploaded and optimized via Cloudinary.');
+                                } catch (err) {
+                                  setDUploadErr(
+                                    err instanceof Error ? err.message : 'Artwork upload failed.',
+                                  );
+                                } finally {
+                                  setDUploading(false);
+                                }
+                              }}
+                            />
+                          </label>
+                          <button
+                            type="button"
+                            className="btn s d"
+                            disabled={dUploading}
+                            onClick={() => {
+                              if (dPublicId && dPublicId !== existingDesign?.publicId) {
+                                void deleteCloudinaryImage(dPublicId);
+                              }
+                              setDImageUrl('');
+                              setDPublicId('');
+                              setDWidth(0);
+                              setDHeight(0);
+                              setDFormat('');
+                              setDBytes(0);
+                              setDUploadOk('Image removed. Click Save to confirm.');
+                              setDUploadErr('');
+                            }}
+                          >
+                            Remove Image
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <label className="design-upload-drop">
+                      <input
+                        id="df_file"
+                        type="file"
+                        accept="image/jpeg,image/png,image/webp,image/gif"
+                        className="hidden"
+                        disabled={dUploading}
+                        onChange={async (e) => {
+                          const file = e.target.files?.[0];
+                          e.target.value = '';
+                          if (!file) return;
+                          setDUploadErr('');
+                          setDUploadOk('');
+                          setDUploading(true);
+                          try {
+                            const uploaded = await uploadImageToCloudinary(file, 'designs');
+                            if (!dName.trim()) setDName(file.name);
+                            setDImageUrl(uploaded.secureUrl);
+                            setDPublicId(uploaded.publicId);
+                            setDWidth(uploaded.width);
+                            setDHeight(uploaded.height);
+                            setDFormat(uploaded.format);
+                            setDBytes(uploaded.bytes);
+                            setDUploadOk('Artwork uploaded and optimized via Cloudinary.');
+                          } catch (err) {
+                            setDUploadErr(
+                              err instanceof Error ? err.message : 'Artwork upload failed.',
+                            );
+                          } finally {
+                            setDUploading(false);
+                          }
+                        }}
+                      />
+                      <span>
+                        {dUploading
+                          ? 'Uploading artwork to Cloudinary...'
+                          : 'Click to upload artwork image (optional)'}
+                      </span>
+                      <small className="mut">
+                        Signed upload · Auto-optimized delivery (f_auto, q_auto)
+                      </small>
+                    </label>
+                  )}
+                  {dUploadErr && <div className="aerr" style={{ textAlign: 'left', margin: '6px 0 0' }}>{dUploadErr}</div>}
+                  {dUploadOk && <div className="text-xs font-semibold text-emerald-700 mt-1.5">{dUploadOk}</div>}
+                </div>
+              </div>
+              <div className="f full">
                 <label htmlFor="dt">Notes</label>
                 <textarea id="dt" value={dNotes} onChange={(e) => setDNotes(e.target.value)} />
               </div>
@@ -565,18 +726,32 @@ export const ActionModals: React.FC<ActionModalsProps> = ({
               <button
                 type="button"
                 className="btn p"
+                disabled={dUploading}
                 onClick={() => {
                   if (!dName.trim()) return onToast('File name required');
-                  onSaveDesign({
-                    name: dName,
-                    customer: dCust,
-                    job: dJob,
-                    status: dStat,
-                    notes: dNotes,
-                  });
+                  const oldSavedPublicId = existingDesign?.publicId;
+                  if (oldSavedPublicId && oldSavedPublicId !== dPublicId) {
+                    void deleteCloudinaryImage(oldSavedPublicId);
+                  }
+                  onSaveDesign(
+                    {
+                      name: dName.trim(),
+                      customer: dCust.trim(),
+                      job: dJob.trim(),
+                      status: dStat,
+                      notes: dNotes.trim(),
+                      imageUrl: dImageUrl || undefined,
+                      publicId: dPublicId || undefined,
+                      imageWidth: dWidth || undefined,
+                      imageHeight: dHeight || undefined,
+                      imageFormat: dFormat || undefined,
+                      bytes: dBytes || undefined,
+                    },
+                    existingDesign?.id,
+                  );
                 }}
               >
-                Save
+                {dUploading ? 'Uploading...' : existingDesign ? 'Update Design' : 'Save'}
               </button>
             </div>
           </>
@@ -796,15 +971,17 @@ export const ActionModals: React.FC<ActionModalsProps> = ({
         {modal.type === 'changePin' && (
           <>
             <div className="fg">
-              <div className="f full">
-                <label htmlFor="cp0">Current PIN</label>
-                <input
-                  id="cp0"
-                  type="password"
-                  value={cp0}
-                  onChange={(e) => setCp0(e.target.value)}
-                />
-              </div>
+              {getAuth() && (
+                <div className="f full">
+                  <label htmlFor="cp0">Current PIN</label>
+                  <input
+                    id="cp0"
+                    type="password"
+                    value={cp0}
+                    onChange={(e) => setCp0(e.target.value)}
+                  />
+                </div>
+              )}
               <div className="f">
                 <label htmlFor="cp1">New PIN (4–6 digits)</label>
                 <input
@@ -831,11 +1008,7 @@ export const ActionModals: React.FC<ActionModalsProps> = ({
                 className="btn p"
                 onClick={async () => {
                   const a = getAuth();
-                  if (!a) {
-                    setCpErr('No PIN configured yet');
-                    return;
-                  }
-                  if ((await hashPin(cp0, a.salt)) !== a.hash) {
+                  if (a && (await hashPin(cp0, a.salt)) !== a.hash) {
                     setCpErr('Current PIN is wrong');
                     return;
                   }
@@ -848,12 +1021,16 @@ export const ActionModals: React.FC<ActionModalsProps> = ({
                     return;
                   }
                   const salt = Math.random().toString(36).slice(2);
-                  saveAuth({ name: a.name, salt, hash: await hashPin(cp1, salt) });
+                  saveAuth({
+                    name: a?.name || state.settings.owner || 'Admin',
+                    salt,
+                    hash: await hashPin(cp1, salt),
+                  });
                   onClose();
-                  onToast('PIN updated');
+                  onToast(a ? 'PIN updated' : 'Terminal PIN enabled');
                 }}
               >
-                Update PIN
+                {getAuth() ? 'Update PIN' : 'Set Terminal PIN'}
               </button>
             </div>
           </>

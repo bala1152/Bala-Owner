@@ -2,13 +2,22 @@ import React, { useState } from 'react';
 import type {
   AppSettings,
   AppState,
+  DesignFile,
   JobStage,
   PrintSize,
   QuoteStatus,
   TrashEntry,
 } from '../types/billing.ts';
 import { STAGES, fmtD, money, sum, today } from '../utils/billing.ts';
+import {
+  deleteCloudinaryImage,
+  formatBytes,
+  getOptimizedCloudinaryUrl,
+  isSafeImageUrl,
+  uploadImageToCloudinary,
+} from '../utils/cloudinary.ts';
 import { dayOrdinal, isSalaryDueOnDate, parseYmd } from '../utils/salary.ts';
+import { ASSET_IMAGES } from '../utils/storage.ts';
 import { DEFAULT_UPI_CONFIG } from '../utils/upi.ts';
 import { Icon } from './Icon.tsx';
 
@@ -19,7 +28,7 @@ export type ModalRequest =
   | { type: 'payment'; invoiceId?: string }
   | { type: 'expense' }
   | { type: 'product'; idx?: number }
-  | { type: 'design' }
+  | { type: 'design'; id?: number }
   | { type: 'purchase' }
   | { type: 'stock'; idx?: number }
   | { type: 'staff'; idx?: number }
@@ -105,6 +114,9 @@ export const SecondaryPages: React.FC<PagesProps & { page: string }> = ({
   const [invQ, setInvQ] = useState('');
   const [custQ, setCustQ] = useState('');
   const [jobF, setJobF] = useState<string>('All');
+  const [previewDesign, setPreviewDesign] = useState<DesignFile | null>(null);
+  const [logoUploading, setLogoUploading] = useState(false);
+  const [logoUploadErr, setLogoUploadErr] = useState('');
   const [settingsForm, setSettingsForm] = useState<AppSettings>(() => ({
     ...state.settings,
     upiId: state.settings.upiId || DEFAULT_UPI_CONFIG.pa,
@@ -803,12 +815,16 @@ export const SecondaryPages: React.FC<PagesProps & { page: string }> = ({
 
   if (page === 'designfiles') {
     const list = [...state.designs].reverse();
+    const activePreview = previewDesign
+      ? state.designs.find((x) => x.id === previewDesign.id) || previewDesign
+      : null;
+
     return (
       <>
         <div className="sh">
           <div>
             <h2>Design Files</h2>
-            <p>Track customer artwork, versions and approvals</p>
+            <p>Upload customer artwork via Cloudinary, track versions &amp; approvals</p>
           </div>
           <button type="button" className="btn p" onClick={() => onOpenModal({ type: 'design' })}>
             <Icon name="plus" inline /> Add Design
@@ -822,6 +838,7 @@ export const SecondaryPages: React.FC<PagesProps & { page: string }> = ({
               <table>
                 <thead>
                   <tr>
+                    <th>Artwork</th>
                     <th>Date</th>
                     <th>File Name</th>
                     <th>Customer</th>
@@ -832,48 +849,152 @@ export const SecondaryPages: React.FC<PagesProps & { page: string }> = ({
                   </tr>
                 </thead>
                 <tbody>
-                  {list.map((d) => (
-                    <tr key={d.id}>
-                      <td>{fmtD(d.date)}</td>
-                      <td>
-                        <b>{d.name}</b>
-                      </td>
-                      <td>{d.customer}</td>
-                      <td>{d.job || '-'}</td>
-                      <td>
-                        <select
-                          aria-label={`Status for ${d.name}`}
-                          value={d.status}
-                          onChange={(e) => onUpdateDesignStatus(d.id, e.target.value as QuoteStatus)}
-                        >
-                          {(['Draft', 'Sent', 'Approved', 'Rejected'] as const).map((s) => (
-                            <option key={s}>{s}</option>
-                          ))}
-                        </select>
-                      </td>
-                      <td>{d.notes}</td>
-                      <td>
-                        {isAdmin && (
-                          <button
-                            type="button"
-                            className="btn s d"
-                            aria-label={`Delete ${d.name}`}
-                            onClick={() => onDeleteDesign(d.id)}
+                  {list.map((d) => {
+                    const thumbUrl = d.imageUrl
+                      ? getOptimizedCloudinaryUrl(d.imageUrl, {
+                          width: 140,
+                          height: 100,
+                          crop: 'fill',
+                        })
+                      : '';
+                    return (
+                      <tr key={d.id}>
+                        <td>
+                          {thumbUrl ? (
+                            <button
+                              type="button"
+                              className="design-thumb-btn"
+                              title="Preview artwork"
+                              onClick={() => setPreviewDesign(d)}
+                            >
+                              <img src={thumbUrl} alt={d.name} loading="lazy" />
+                            </button>
+                          ) : (
+                            <span className="bd n">File ref</span>
+                          )}
+                        </td>
+                        <td>{fmtD(d.date)}</td>
+                        <td>
+                          <b>{d.name}</b>
+                        </td>
+                        <td>{d.customer}</td>
+                        <td>{d.job || '-'}</td>
+                        <td>
+                          <select
+                            aria-label={`Status for ${d.name}`}
+                            value={d.status}
+                            onChange={(e) => onUpdateDesignStatus(d.id, e.target.value as QuoteStatus)}
                           >
-                            <Icon name="trash" inline className="o" />
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
+                            {(['Draft', 'Sent', 'Approved', 'Rejected'] as const).map((s) => (
+                              <option key={s}>{s}</option>
+                            ))}
+                          </select>
+                        </td>
+                        <td>{d.notes}</td>
+                        <td>
+                          <div className="flex flex-wrap gap-1">
+                            {thumbUrl && (
+                              <button
+                                type="button"
+                                className="btn s"
+                                onClick={() => setPreviewDesign(d)}
+                              >
+                                <Icon name="show" inline /> View
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="btn s"
+                              onClick={() => onOpenModal({ type: 'design', id: d.id })}
+                            >
+                              <Icon name="edit" inline /> Edit
+                            </button>
+                            {isAdmin && (
+                              <button
+                                type="button"
+                                className="btn s d"
+                                aria-label={`Delete ${d.name}`}
+                                onClick={() => onDeleteDesign(d.id)}
+                              >
+                                <Icon name="trash" inline className="o" />
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
           )}
         </div>
         <p className="mut mt-2 text-xs">
-          Tip: record the file name / folder location here; the artwork itself stays on your computer.
+          Tip: Upload artwork images directly (JPG, PNG, WebP, GIF up to 10 MB) for fast Cloudinary CDN previews, or save local CDR/AI/PSD filenames.
         </p>
+
+        {activePreview && activePreview.imageUrl && isSafeImageUrl(activePreview.imageUrl) && (
+          <div
+            className="mb"
+            onClick={(e) => e.target === e.currentTarget && setPreviewDesign(null)}
+          >
+            <div className="md" style={{ width: 'min(860px, 100%)' }}>
+              <div className="mh">
+                <span>Artwork Preview – {activePreview.name}</span>
+                <button
+                  type="button"
+                  onClick={() => setPreviewDesign(null)}
+                  aria-label="Close artwork preview"
+                >
+                  <Icon name="x" inline />
+                </button>
+              </div>
+              <div className="design-lightbox-img">
+                <img
+                  src={
+                    getOptimizedCloudinaryUrl(activePreview.imageUrl, {
+                      width: 1200,
+                      crop: 'limit',
+                    }) || activePreview.imageUrl
+                  }
+                  alt={activePreview.name}
+                />
+              </div>
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+                <div>
+                  <b>{activePreview.customer || 'General'}</b>
+                  {activePreview.job ? ` · ${activePreview.job}` : ''}
+                  {activePreview.imageWidth && activePreview.imageHeight
+                    ? ` · ${activePreview.imageWidth} × ${activePreview.imageHeight}px`
+                    : ''}
+                  {activePreview.imageFormat ? ` · ${activePreview.imageFormat.toUpperCase()}` : ''}
+                  {activePreview.bytes ? ` · ${formatBytes(activePreview.bytes)}` : ''}
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <a
+                    href={activePreview.imageUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="btn s"
+                  >
+                    Open Original
+                  </a>
+                  <button
+                    type="button"
+                    className="btn s p"
+                    onClick={() => {
+                      const targetId = activePreview.id;
+                      setPreviewDesign(null);
+                      onOpenModal({ type: 'design', id: targetId });
+                    }}
+                  >
+                    <Icon name="edit" inline /> Replace / Edit
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
       </>
     );
   }
@@ -1591,6 +1712,98 @@ export const SecondaryPages: React.FC<PagesProps & { page: string }> = ({
               </select>
             </div>
             <div className="f full">
+              <label htmlFor="set_logo">Shop Logo (Cloudinary · Sidebar &amp; Printed Bills)</label>
+              <div className="design-upload-box">
+                <div className="design-upload-preview">
+                  <img
+                    src={
+                      getOptimizedCloudinaryUrl(settingsForm.logoUrl, {
+                        width: 320,
+                        crop: 'limit',
+                      }) || ASSET_IMAGES.logo
+                    }
+                    alt={settingsForm.shop}
+                  />
+                  <div className="design-upload-meta">
+                    <div>
+                      <b>{settingsForm.logoUrl ? 'Custom Cloudinary Logo' : 'Default Shop Logo'}</b>
+                      <small className="mut block">
+                        Shown on login screen, sidebar, and A4/A5 printed invoices
+                      </small>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      <label className="btn s cursor-pointer">
+                        {logoUploading ? 'Uploading...' : settingsForm.logoUrl ? 'Replace Logo' : 'Upload Logo'}
+                        <input
+                          id="set_logo"
+                          type="file"
+                          accept="image/jpeg,image/png,image/webp,image/gif"
+                          className="hidden"
+                          disabled={logoUploading}
+                          onChange={async (e) => {
+                            const file = e.target.files?.[0];
+                            e.target.value = '';
+                            if (!file) return;
+                            setLogoUploadErr('');
+                            setLogoUploading(true);
+                            try {
+                              const uploaded = await uploadImageToCloudinary(file, 'branding');
+                              const oldTempId =
+                                settingsForm.logoPublicId &&
+                                settingsForm.logoPublicId !== state.settings.logoPublicId
+                                  ? settingsForm.logoPublicId
+                                  : '';
+                              if (oldTempId) void deleteCloudinaryImage(oldTempId);
+                              setSettingsForm((prev) => ({
+                                ...prev,
+                                logoUrl: uploaded.secureUrl,
+                                logoPublicId: uploaded.publicId,
+                              }));
+                              onToast('Logo uploaded — click Save Settings to apply');
+                            } catch (err) {
+                              setLogoUploadErr(
+                                err instanceof Error ? err.message : 'Logo upload failed.',
+                              );
+                            } finally {
+                              setLogoUploading(false);
+                            }
+                          }}
+                        />
+                      </label>
+                      {settingsForm.logoUrl && (
+                        <button
+                          type="button"
+                          className="btn s d"
+                          disabled={logoUploading}
+                          onClick={() => {
+                            if (
+                              settingsForm.logoPublicId &&
+                              settingsForm.logoPublicId !== state.settings.logoPublicId
+                            ) {
+                              void deleteCloudinaryImage(settingsForm.logoPublicId);
+                            }
+                            setSettingsForm((prev) => ({
+                              ...prev,
+                              logoUrl: undefined,
+                              logoPublicId: undefined,
+                            }));
+                            onToast('Default logo selected — click Save Settings to apply');
+                          }}
+                        >
+                          Reset Default
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+                {logoUploadErr && (
+                  <div className="aerr" style={{ textAlign: 'left', margin: '6px 0 0' }}>
+                    {logoUploadErr}
+                  </div>
+                )}
+              </div>
+            </div>
+            <div className="f full">
               <label htmlFor="set_terms">Terms &amp; Conditions</label>
               <textarea
                 id="set_terms"
@@ -1602,7 +1815,20 @@ export const SecondaryPages: React.FC<PagesProps & { page: string }> = ({
           </div>
 
           <div className="acts">
-            <button type="button" className="btn p" onClick={() => onSaveSettings(settingsForm)}>
+            <button
+              type="button"
+              className="btn p"
+              disabled={logoUploading}
+              onClick={() => {
+                if (
+                  state.settings.logoPublicId &&
+                  state.settings.logoPublicId !== settingsForm.logoPublicId
+                ) {
+                  void deleteCloudinaryImage(state.settings.logoPublicId);
+                }
+                onSaveSettings(settingsForm);
+              }}
+            >
               Save Settings
             </button>
             <button type="button" className="btn" onClick={() => onOpenModal({ type: 'changePin' })}>

@@ -1,6 +1,7 @@
 import React from 'react';
 import type { AppSettings, Invoice, JobOrder, PrintSize } from '../types/billing.ts';
 import { advOf, fmtD, inWords, money } from '../utils/billing.ts';
+import { getOptimizedCloudinaryUrl } from '../utils/cloudinary.ts';
 import { ASSET_IMAGES } from '../utils/storage.ts';
 import { hasBalanceDue } from '../utils/upi.ts';
 import { Icon } from './Icon.tsx';
@@ -31,6 +32,8 @@ export const PrintPreviewModal: React.FC<PrintPreviewModalProps> = ({
   const job = jobs.find((j) => j.invoice === invoice.id);
   const dash = '—';
   const ad = String(settings.address || '').replace(/ - /g, ' – ');
+  const shopLogo =
+    getOptimizedCloudinaryUrl(settings.logoUrl, { width: 420, crop: 'limit' }) || ASSET_IMAGES.logo;
 
   const pageCss = `@page{size:${printSize === 'a4' ? 'A4' : printSize === 'a5' ? 'A5' : '80mm auto'};margin:${printSize === 't80' ? '2mm' : '0'}}`;
 
@@ -201,7 +204,7 @@ export const PrintPreviewModal: React.FC<PrintPreviewModalProps> = ({
             return (
               <div key={pi} className={`sheet ${printSize}${dn}`} data-testid="print-sheet">
                 <div className="hd">
-                  <img src={ASSET_IMAGES.logo} alt={settings.shop} />
+                  <img src={shopLogo} alt={settings.shop} />
                   <div className="ad">
                     <b>{ad} – {settings.pin}</b>
                     <br />

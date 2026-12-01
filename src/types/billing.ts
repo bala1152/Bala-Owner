@@ -106,6 +106,12 @@ export interface DesignFile {
   job: string;
   status: QuoteStatus;
   notes: string;
+  imageUrl?: string;
+  publicId?: string;
+  imageWidth?: number;
+  imageHeight?: number;
+  imageFormat?: string;
+  bytes?: number;
 }
 
 export interface Purchase {
@@ -195,6 +201,8 @@ export interface AppSettings {
   printSize?: PrintSize;
   upiId?: string;
   upiName?: string;
+  logoUrl?: string;
+  logoPublicId?: string;
 }
 
 export interface AppState {

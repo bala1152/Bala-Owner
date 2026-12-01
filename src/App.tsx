@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import type { Session, User } from '@supabase/supabase-js';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ActionModals } from './components/ActionModals.tsx';
 import { AuthOverlay } from './components/AuthOverlay.tsx';
 import { BillViewModal } from './components/BillViewModal.tsx';
@@ -9,6 +10,7 @@ import { type BillPrefill, NewBillPage } from './components/NewBillPage.tsx';
 import { PrintPreviewModal } from './components/PrintPreviewModal.tsx';
 import { type ModalRequest, SecondaryPages } from './components/ShopPages.tsx';
 import { UpiPayModal } from './components/UpiPayModal.tsx';
+import { supabase } from './lib/supabase.ts';
 import type {
   AppSettings,
   AppState,
@@ -39,9 +41,11 @@ import {
   sum,
   today,
 } from './utils/billing.ts';
+import { deleteCloudinaryImage, getOptimizedCloudinaryUrl } from './utils/cloudinary.ts';
 import { syncStaffSalaryNotifications } from './utils/salary.ts';
 import {
   ASSET_IMAGES,
+  STORAGE_KEY,
   createEmptyState,
   createTrashEntry,
   getAuth,
@@ -117,6 +121,39 @@ const NAV: NavGroup[] = [
 
 const ADMIN_PAGES = ['staff', 'settings', 'trash'];
 
+const PAGE_TO_PATH: Record<string, string> = {
+  dashboard: '/',
+  newbill: '/new-bill',
+  invoices: '/invoices',
+  quotations: '/quotations',
+  jobs: '/jobs',
+  customers: '/customers',
+  products: '/products',
+  designfiles: '/design-files',
+  purchases: '/purchases',
+  stock: '/stock',
+  payments: '/payments',
+  expenses: '/expenses',
+  reports: '/reports',
+  dues: '/dues',
+  staff: '/staff',
+  trash: '/trash',
+  settings: '/settings',
+};
+
+const PATH_TO_PAGE: Record<string, string> = Object.fromEntries(
+  Object.entries(PAGE_TO_PATH).map(([pageId, routePath]) => [routePath, pageId]),
+);
+
+function resolveInitialPage(): string {
+  try {
+    const cleanPath = window.location.pathname.replace(/\/+$/, '') || '/';
+    return PATH_TO_PAGE[cleanPath] || 'dashboard';
+  } catch {
+    return 'dashboard';
+  }
+}
+
 function isAutostartMode(): boolean {
   try {
     return new URLSearchParams(window.location.search).get('autostart') === '1';
@@ -126,19 +163,30 @@ function isAutostartMode(): boolean {
 }
 
 export default function App() {
-  const [state, setState] = useState<AppState>(() => loadState());
+  const [state, setState] = useState<AppState>(() => createEmptyState());
+  const latestStateRef = useRef<AppState>(state);
+  const loadedUidRef = useRef<string | null>(null);
+  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
+
+  const [authReady, setAuthReady] = useState(!supabase);
+  const [supabaseUser, setSupabaseUser] = useState<User | null>(null);
+  const [passwordRecoveryMode, setPasswordRecoveryMode] = useState(false);
+  const [workspaceLoading, setWorkspaceLoading] = useState(false);
+  const [workspaceError, setWorkspaceError] = useState('');
+  const [workspaceLoaded, setWorkspaceLoaded] = useState(false);
+  const [saveTick, setSaveTick] = useState(0);
+
   const [authRecord, setAuthRecord] = useState(() => getAuth());
-  const [authenticated, setAuthenticated] = useState<boolean>(() => {
-    if (isAutostartMode()) {
-      setSessionUser('admin');
-      setSessionActive(true);
-      return true;
-    }
-    return Boolean(getAuth() && isSessionActive());
-  });
+  const [authenticated, setAuthenticated] = useState<boolean>(false);
   const [curUser, setCurUser] = useState<string>(() => (isAutostartMode() ? 'admin' : getSessionUser()));
 
-  const [page, setPage] = useState<string>('dashboard');
+  const [page, setPage] = useState<string>(() => {
+    const initial = resolveInitialPage();
+    if (getSessionUser() !== 'admin' && ADMIN_PAGES.includes(initial)) {
+      return 'dashboard';
+    }
+    return initial;
+  });
   const [openGroup, setOpenGroup] = useState<string | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
@@ -168,7 +216,7 @@ export default function App() {
     onUndo?: () => void;
   } | null>(null);
 
-  const toastTimerRef = React.useRef<number | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
 
   const showToast = useCallback((text: string, undoLabel?: string, onUndo?: () => void) => {
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
@@ -180,12 +228,167 @@ export default function App() {
   }, []);
 
   const commitState = useCallback((updater: (prev: AppState) => AppState) => {
-    setState((prev) => {
-      const next = updater(prev);
-      saveState(next);
-      return next;
-    });
+    const prev = latestStateRef.current;
+    const next = updater(prev);
+    if (next === prev) return;
+    latestStateRef.current = next;
+    saveState(next);
+    setState(next);
+    if (loadedUidRef.current) {
+      setSaveTick((t) => t + 1);
+    }
   }, []);
+
+  const loadCloudWorkspace = useCallback(async (session: Session) => {
+    setWorkspaceLoading(true);
+    setWorkspaceError('');
+    try {
+      let localMigrationSeed: AppState | null = null;
+      try {
+        if (localStorage.getItem(STORAGE_KEY)) {
+          const cached = loadState();
+          if (!cached.demo || cached.invoices.length > 0 || cached.customers.length > 0) {
+            localMigrationSeed = cached;
+          }
+        }
+      } catch {
+        localMigrationSeed = null;
+      }
+
+      const resp = await fetch('/api/workspace', {
+        method: localMigrationSeed ? 'POST' : 'GET',
+        cache: 'no-store',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${session.access_token}`,
+        },
+        ...(localMigrationSeed
+          ? { body: JSON.stringify({ workspace: localMigrationSeed }) }
+          : {}),
+      });
+      const payload = (await resp.json().catch(() => ({}))) as {
+        workspace?: AppState;
+        error?: string;
+      };
+      if (!resp.ok || !payload.workspace) {
+        throw new Error(payload.error || 'Unable to load your workspace. Please try again.');
+      }
+
+      const synced = syncStaffSalaryNotifications(payload.workspace, today());
+      const finalState = synced.nextState;
+      saveState(finalState);
+      latestStateRef.current = finalState;
+      loadedUidRef.current = session.user.id;
+      setState(finalState);
+      setWorkspaceLoaded(true);
+
+      const localPinAuth = getAuth();
+      if (isAutostartMode() || !localPinAuth || isSessionActive()) {
+        if (!localPinAuth || isAutostartMode()) {
+          setSessionUser('admin');
+          setSessionActive(true);
+        }
+        setCurUser(localPinAuth && !isAutostartMode() ? getSessionUser() : 'admin');
+        setAuthRecord(localPinAuth);
+        setAuthenticated(true);
+      } else {
+        setAuthRecord(localPinAuth);
+        setAuthenticated(false);
+      }
+
+      if (synced.addedCount > 0) {
+        setSaveTick((t) => t + 1);
+      }
+    } catch (error) {
+      loadedUidRef.current = null;
+      setWorkspaceLoaded(false);
+      setWorkspaceError(
+        error instanceof Error ? error.message : 'Unable to load your workspace. Please try again.',
+      );
+    } finally {
+      setWorkspaceLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!supabase) {
+      setAuthReady(true);
+      return;
+    }
+
+    let mounted = true;
+
+    const applySession = (session: Session | null, event?: string) => {
+      if (!mounted) return;
+      setAuthReady(true);
+      if (event === 'PASSWORD_RECOVERY') {
+        setPasswordRecoveryMode(true);
+      }
+      setSupabaseUser(session?.user ?? null);
+      if (!session?.user) {
+        loadedUidRef.current = null;
+        setWorkspaceLoaded(false);
+        setWorkspaceLoading(false);
+        setWorkspaceError('');
+        setAuthenticated(false);
+        const empty = createEmptyState();
+        latestStateRef.current = empty;
+        setState(empty);
+        return;
+      }
+      if (loadedUidRef.current !== session.user.id) {
+        void loadCloudWorkspace(session);
+      }
+    };
+
+    void supabase.auth.getSession().then(({ data }) => {
+      applySession(data.session ?? null);
+    });
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((event, session) => {
+      applySession(session ?? null, event);
+    });
+
+    return () => {
+      mounted = false;
+      subscription.unsubscribe();
+    };
+  }, [loadCloudWorkspace]);
+
+  useEffect(() => {
+    if (saveTick === 0 || !loadedUidRef.current || !supabase) return;
+    const uid = loadedUidRef.current;
+    const timer = window.setTimeout(() => {
+      const snapshot = latestStateRef.current;
+      saveQueueRef.current = saveQueueRef.current
+        .catch(() => undefined)
+        .then(async () => {
+          if (!supabase) return;
+          const { data } = await supabase.auth.getSession();
+          const session = data.session;
+          if (!session || session.user.id !== uid) return;
+          const resp = await fetch('/api/workspace', {
+            method: 'PUT',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${session.access_token}`,
+            },
+            body: JSON.stringify({ workspace: snapshot }),
+          });
+          if (!resp.ok) {
+            const errBody = (await resp.json().catch(() => ({}))) as { error?: string };
+            throw new Error(errBody.error || 'Unable to sync your changes.');
+          }
+        })
+        .catch((err) => {
+          console.error('Workspace sync failed:', err);
+          showToast(err instanceof Error ? err.message : 'Unable to sync your changes.');
+        });
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [saveTick, showToast]);
 
   const isAdmin = curUser === 'admin';
   const meStaff = isAdmin ? null : state.staff.find((s) => String(s.id) === curUser) || null;
@@ -254,6 +457,7 @@ export default function App() {
   }, [handleUndoTrash, isAdmin, state.trash]);
 
   useEffect(() => {
+    if (!workspaceLoaded) return;
     const syncSalary = () => {
       commitState((prev) => syncStaffSalaryNotifications(prev, today()).nextState);
     };
@@ -264,26 +468,62 @@ export default function App() {
       window.clearInterval(timer);
       window.removeEventListener('focus', syncSalary);
     };
-  }, [commitState]);
+  }, [commitState, workspaceLoaded]);
 
-  const go = (p: string) => {
-    if (!isAdmin && ADMIN_PAGES.includes(p)) {
-      showToast('Admin only');
-      return;
-    }
-    if (p !== 'newbill') setPrefill(null);
-    setPage(p);
-    setSidebarOpen(false);
-    window.scrollTo(0, 0);
-  };
+  const go = useCallback(
+    (p: string) => {
+      if (!isAdmin && ADMIN_PAGES.includes(p)) {
+        showToast('Admin only');
+        return;
+      }
+      if (p !== 'newbill') setPrefill(null);
+      setPage(p);
+      setSidebarOpen(false);
+      const nextPath = PAGE_TO_PATH[p] || '/';
+      try {
+        const curPath = window.location.pathname.replace(/\/+$/, '') || '/';
+        if (curPath !== nextPath) {
+          window.history.pushState({ page: p }, '', nextPath + window.location.search);
+        }
+      } catch {
+        // ignore history API errors
+      }
+      window.scrollTo(0, 0);
+    },
+    [isAdmin, showToast],
+  );
 
-  const handleLogout = () => {
+  useEffect(() => {
+    const onPopState = () => {
+      const target = resolveInitialPage();
+      if (!isAdmin && ADMIN_PAGES.includes(target)) {
+        setPage('dashboard');
+      } else {
+        setPage(target);
+      }
+      setSidebarOpen(false);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [isAdmin]);
+
+  const handleLogout = async () => {
     setStatOpen(false);
     setStatTab('Daily');
     setSessionUser(null);
     setSessionActive(false);
     setAuthenticated(false);
+    setPasswordRecoveryMode(false);
     setAuthRecord(getAuth());
+    loadedUidRef.current = null;
+    setWorkspaceLoaded(false);
+    try {
+      if (supabase) {
+        await supabase.auth.signOut();
+      }
+    } catch {
+      // ignore sign-out errors
+    }
   };
 
   const withTrashDelete = (
@@ -721,12 +961,16 @@ export default function App() {
   const openCount = (st: JobStage) =>
     state.jobs.filter((j) => j.status === st && (st !== 'Delivered' || j.upd === today())).length;
 
+  const shopLogo =
+    getOptimizedCloudinaryUrl(state.settings.logoUrl, { width: 420, crop: 'limit' }) ||
+    ASSET_IMAGES.logo;
+
   return (
     <>
       <div className="app">
         <aside className={`side ${sidebarOpen ? 'show' : ''}`} id="side">
           <div className="logo">
-            <img src={ASSET_IMAGES.logo} alt="Sakthi Digital Flex" />
+            <img src={shopLogo} alt={state.settings.shop || 'Sakthi Digital Flex'} />
           </div>
           <nav className="nav" aria-label="Primary navigation">
             {NAV.filter((n) => isAdmin || !ADMIN_PAGES.includes(n.id)).map((n) => {
@@ -773,7 +1017,7 @@ export default function App() {
             })}
           </nav>
           <div className="promo">
-            <img src={ASSET_IMAGES.promo} alt="Sakthi Digital Flex Print Services" />
+            <img src={ASSET_IMAGES.promo} alt="Sakthi Digital Flex Print Services" loading="lazy" />
           </div>
         </aside>
 
@@ -1561,6 +1805,13 @@ export default function App() {
                     message: 'Delete forever? This cannot be undone.',
                     confirmLabel: 'Delete Forever',
                     onConfirm: () => {
+                      const entry = (state.trash || []).find((x) => x.id === id);
+                      const designPublicIds = (entry?.rem?.designs || [])
+                        .map((item) => String(item.d?.publicId || ''))
+                        .filter(Boolean);
+                      designPublicIds.forEach((pid) => {
+                        void deleteCloudinaryImage(pid);
+                      });
                       commitState((prev) => ({
                         ...prev,
                         trash: (prev.trash || []).filter((x) => x.id !== id),
@@ -1575,6 +1826,12 @@ export default function App() {
                     message: 'Empty the Recycle Bin? Cannot be undone.',
                     confirmLabel: 'Empty Bin',
                     onConfirm: () => {
+                      (state.trash || []).forEach((entry) => {
+                        (entry.rem?.designs || []).forEach((item) => {
+                          const pid = String(item.d?.publicId || '');
+                          if (pid) void deleteCloudinaryImage(pid);
+                        });
+                      });
                       commitState((prev) => ({ ...prev, trash: [] }));
                       setConfirmDlg(null);
                     },
@@ -1725,12 +1982,18 @@ export default function App() {
             }));
             setActionModal(null);
           }}
-          onSaveDesign={(d: Omit<DesignFile, 'id' | 'date'>) => {
+          onSaveDesign={(d: Omit<DesignFile, 'id' | 'date'>, editId?: number) => {
             commitState((prev) => ({
               ...prev,
-              designs: [...prev.designs, { id: Date.now(), date: today(), ...d }],
+              designs:
+                editId != null
+                  ? prev.designs.map((item) =>
+                      item.id === editId ? { ...item, ...d } : item,
+                    )
+                  : [...prev.designs, { id: Date.now(), date: today(), ...d }],
             }));
             setActionModal(null);
+            showToast(editId != null ? 'Design updated' : 'Design saved');
           }}
           onSavePurchase={(p: Omit<Purchase, 'id'>) => {
             commitState((prev) => {
@@ -1796,11 +2059,31 @@ export default function App() {
       )}
 
       {/* Auth Setup / Login Gate */}
-      {!authenticated && (
+      {(!authReady || !supabaseUser || passwordRecoveryMode || !workspaceLoaded || !authenticated) && (
         <AuthOverlay
+          authReady={authReady}
+          supabaseUser={supabaseUser}
+          passwordRecoveryMode={passwordRecoveryMode}
+          workspaceLoading={workspaceLoading}
+          workspaceError={workspaceError}
           authRecord={authRecord}
           defaultOwnerName={state.settings.owner}
+          logoUrl={state.settings.logoUrl}
           staff={state.staff}
+          onPasswordRecoveryDone={() => {
+            setPasswordRecoveryMode(false);
+            showToast('Password updated successfully');
+          }}
+          onRetryWorkspace={() => {
+            if (supabase) {
+              void supabase.auth.getSession().then(({ data }) => {
+                if (data.session) void loadCloudWorkspace(data.session);
+              });
+            }
+          }}
+          onSupabaseSignOut={() => {
+            void handleLogout();
+          }}
           onSuccess={(userKey, ownerName) => {
             if (ownerName) {
               commitState((prev) => ({
@@ -1822,9 +2105,17 @@ export default function App() {
             sessionStorage.clear();
             const fresh = createEmptyState();
             saveState(fresh);
+            latestStateRef.current = fresh;
             setState(fresh);
             setAuthRecord(null);
-            setAuthenticated(false);
+            if (supabaseUser) {
+              setSessionUser('admin');
+              setSessionActive(true);
+              setAuthenticated(true);
+              setSaveTick((t) => t + 1);
+            } else {
+              setAuthenticated(false);
+            }
           }}
         />
       )}
