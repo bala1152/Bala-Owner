@@ -10,7 +10,7 @@ import {
   isTimeoutOrUpstreamError,
   SupabaseUpstreamError,
 } from '../../src/lib/supabase-server.ts';
-import { verifyBearerHeader } from '../../src/middleware/auth.ts';
+import { isStaffCodeJwt, verifyBearerHeader } from '../../src/middleware/auth.ts';
 import { evaluateAccessGate, isApprovedManagerProfile } from '../../src/utils/rbac.ts';
 import { readJsonBody, sendJson } from '../_cloudinary.ts';
 
@@ -32,7 +32,7 @@ export default async function handler(
 
     const profile = await getOrSyncUserProfile(user);
     const gate = evaluateAccessGate(profile);
-    if (!gate.allowed || !isApprovedManagerProfile(profile)) {
+    if (!gate.allowed || !isApprovedManagerProfile(profile) || isStaffCodeJwt(user.accessToken)) {
       sendJson(res, 403, { error: 'Forbidden: Only authorized Managers can manage staff codes.' });
       return;
     }

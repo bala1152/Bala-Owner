@@ -1175,11 +1175,7 @@ const NotificationsBody: React.FC<{ state: AppState; curUser: string; isAdmin: b
   isAdmin,
 }) => {
   const alertsBase: string[] = [];
-  if (isAdmin) {
-    state.staff
-      .filter((s) => s.req && !s.canEdit)
-      .forEach((s) => alertsBase.push(`Edit access request: ${s.name} (Staff Management → Approve)`));
-  }
+  void isAdmin;
   state.invoices
     .filter((i) => i.balance > 0)
     .slice(-3)

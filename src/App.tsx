@@ -167,12 +167,31 @@ const NAV: NavGroup[] = [
     ],
   },
   { id: 'registrations', label: 'Registration Requests', icon: 'shield' },
-  { id: 'staff', label: 'Staff Management', icon: 'staff' },
+  { id: 'staff', label: 'Add Staff', icon: 'staff' },
   { id: 'trash', label: 'Recycle Bin', icon: 'trash' },
   { id: 'settings', label: 'Settings', icon: 'set' },
 ];
 
 const ADMIN_PAGES = ['registrations', 'staff', 'settings', 'trash'];
+const REPORT_PAGES = ['reports', 'dues'];
+const LOGIN_CHANNEL_KEY = 'sakthi_login_channel';
+const STAFF_CODE_NAME_KEY = 'sakthi_staff_code_name';
+
+function isOtpOnlyAccessToken(accessToken?: string): boolean {
+  if (!accessToken) return false;
+  try {
+    const parts = accessToken.split('.');
+    if (parts.length !== 3) return false;
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+    const payload = JSON.parse(window.atob(padded)) as { amr?: Array<{ method?: string }> };
+    if (!Array.isArray(payload.amr) || payload.amr.length === 0) return false;
+    const methods = payload.amr.map((m) => String(m?.method || '').toLowerCase());
+    return methods.includes('otp') && !methods.includes('password');
+  } catch {
+    return false;
+  }
+}
 
 const PAGE_TO_PATH: Record<string, string> = {
   dashboard: '/',
@@ -236,8 +255,44 @@ export default function App() {
   const [notifDropdownOpen, setNotifDropdownOpen] = useState(false);
   const [regRealtimeTick, setRegRealtimeTick] = useState(0);
   const [passwordRecoveryMode, setPasswordRecoveryMode] = useState(false);
-  const [loginChannel, setLoginChannel] = useState<'manager' | 'admin_secret'>('manager');
+  const [loginChannel, setLoginChannel] = useState<'manager' | 'admin_secret'>(() => {
+    try {
+      return localStorage.getItem(LOGIN_CHANNEL_KEY) === 'admin_secret'
+        ? 'admin_secret'
+        : 'manager';
+    } catch {
+      return 'manager';
+    }
+  });
+  const [staffCodeName, setStaffCodeName] = useState<string>(() => {
+    try {
+      return localStorage.getItem(STAFF_CODE_NAME_KEY) || '';
+    } catch {
+      return '';
+    }
+  });
   const [authModalOpen, setAuthModalOpen] = useState(false);
+
+  const updateLoginChannel = useCallback(
+    (channel: 'manager' | 'admin_secret', staffName?: string) => {
+      setLoginChannel(channel);
+      const cleanName = channel === 'admin_secret' ? (staffName || '').trim() : '';
+      setStaffCodeName(cleanName);
+      try {
+        if (channel === 'admin_secret') {
+          localStorage.setItem(LOGIN_CHANNEL_KEY, 'admin_secret');
+          if (cleanName) localStorage.setItem(STAFF_CODE_NAME_KEY, cleanName);
+          else localStorage.removeItem(STAFF_CODE_NAME_KEY);
+        } else {
+          localStorage.removeItem(LOGIN_CHANNEL_KEY);
+          localStorage.removeItem(STAFF_CODE_NAME_KEY);
+        }
+      } catch {
+        // ignore storage errors
+      }
+    },
+    [],
+  );
   const [workspaceLoading, setWorkspaceLoading] = useState(false);
   const [workspaceError, setWorkspaceError] = useState('');
   const [workspaceLoaded, setWorkspaceLoaded] = useState(false);
@@ -247,13 +302,9 @@ export default function App() {
   const saveImmediateRef = useRef(false);
 
   const [authRecord, setAuthRecord] = useState(() => getAuth());
-  const [authenticated, setAuthenticated] = useState<boolean>(() => {
-    const localPin = getAuth();
-    if (!localPin || isAutostartMode() || isSessionActive()) {
-      setSessionActive(true);
-      return true;
-    }
-    return false;
+  const [, setAuthenticated] = useState<boolean>(() => {
+    setSessionActive(true);
+    return true;
   });
   const [curUser, setCurUser] = useState<string>(() => (isAutostartMode() ? 'admin' : getSessionUser()));
 
@@ -653,6 +704,13 @@ export default function App() {
       if (!session?.user) {
         loadedUidRef.current = null;
         setLoginChannel('manager');
+        setStaffCodeName('');
+        try {
+          localStorage.removeItem(LOGIN_CHANNEL_KEY);
+          localStorage.removeItem(STAFF_CODE_NAME_KEY);
+        } catch {
+          // ignore
+        }
         setUserProfile(null);
         setProfileLoading(false);
         setProfileError('');
@@ -663,6 +721,14 @@ export default function App() {
         setWorkspaceLoading(false);
         setWorkspaceError('');
         return;
+      }
+      if (isOtpOnlyAccessToken(session.access_token)) {
+        setLoginChannel('admin_secret');
+        try {
+          localStorage.setItem(LOGIN_CHANNEL_KEY, 'admin_secret');
+        } catch {
+          // ignore
+        }
       }
       if (event === 'TOKEN_REFRESHED' && loadedUidRef.current === session.user.id) {
         return;
@@ -832,26 +898,39 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [saveTick, showToast]);
 
+  const isStaffCodeOnly = loginChannel === 'admin_secret';
   const isApprovedSession = !isSupabaseConfigured
     ? true
     : Boolean(supabaseUser && userProfile && evaluateAccessGate(userProfile).allowed);
-  const isManager = isSupabaseConfigured
-    ? isApprovedManagerProfile(userProfile) && curUser === 'admin'
-    : curUser === 'admin';
+  const isManager = isStaffCodeOnly
+    ? false
+    : isSupabaseConfigured
+      ? isApprovedManagerProfile(userProfile) && curUser === 'admin'
+      : curUser === 'admin';
   const isAdmin = isManager;
-  const meStaff = isAdmin ? null : state.staff.find((s) => String(s.id) === curUser) || null;
-  const canEditCustomers =
-    isAdmin || (userProfile ? userProfile.permissions.canEditCustomers : Boolean(meStaff?.canEdit));
-  const canEditProducts =
-    isAdmin || (userProfile ? userProfile.permissions.canEditProducts : Boolean(meStaff?.canEdit));
-  const canCancelBills =
-    isAdmin || (userProfile ? userProfile.permissions.canCancelBills : Boolean(meStaff?.canEdit));
-  const canEdit = isAdmin || Boolean(meStaff?.canEdit) || canCancelBills;
-  const who = userProfile
-    ? userProfile.fullName
-    : isAdmin
-      ? state.settings.owner || 'Admin'
-      : meStaff?.name || 'Staff';
+  const meStaff =
+    isAdmin || isStaffCodeOnly
+      ? null
+      : state.staff.find((s) => String(s.id) === curUser) || null;
+  const canEditCustomers = isStaffCodeOnly
+    ? false
+    : isAdmin || (userProfile ? userProfile.permissions.canEditCustomers : Boolean(meStaff?.canEdit));
+  const canEditProducts = isStaffCodeOnly
+    ? false
+    : isAdmin || (userProfile ? userProfile.permissions.canEditProducts : Boolean(meStaff?.canEdit));
+  const canCancelBills = isStaffCodeOnly
+    ? false
+    : isAdmin || (userProfile ? userProfile.permissions.canCancelBills : Boolean(meStaff?.canEdit));
+  const canEdit = isStaffCodeOnly
+    ? false
+    : isAdmin || Boolean(meStaff?.canEdit) || canCancelBills;
+  const who = isStaffCodeOnly
+    ? staffCodeName || 'Staff'
+    : userProfile
+      ? userProfile.fullName
+      : isAdmin
+        ? state.settings.owner || 'Admin'
+        : meStaff?.name || 'Staff';
 
   const appendNotification = useCallback(
     (baseState: AppState, text: string, to = 'all', byOverride?: string): AppState => {
@@ -930,9 +1009,24 @@ export default function App() {
     };
   }, [commitState, workspaceLoaded]);
 
+  useEffect(() => {
+    if (!isManager && REPORT_PAGES.includes(page)) {
+      setPage('dashboard');
+      try {
+        window.history.replaceState({ page: 'dashboard' }, '', '/');
+      } catch {
+        // ignore history API errors
+      }
+    }
+  }, [isManager, page]);
+
   const go = useCallback(
     (p: string) => {
-      if (!isAdmin && ADMIN_PAGES.includes(p)) {
+      if (!isManager && REPORT_PAGES.includes(p)) {
+        showToast('Reports & Analytics is Manager only');
+        return;
+      }
+      if (!isAdmin && !isStaffCodeOnly && ADMIN_PAGES.includes(p)) {
         showToast('Admin only');
         return;
       }
@@ -950,13 +1044,16 @@ export default function App() {
       }
       window.scrollTo(0, 0);
     },
-    [isAdmin, showToast],
+    [isAdmin, isManager, isStaffCodeOnly, showToast],
   );
 
   useEffect(() => {
     const onPopState = () => {
       const target = resolveInitialPage();
-      if (!isAdmin && ADMIN_PAGES.includes(target)) {
+      if (
+        (!isManager && REPORT_PAGES.includes(target)) ||
+        (!isAdmin && !isStaffCodeOnly && ADMIN_PAGES.includes(target))
+      ) {
         setPage('dashboard');
       } else {
         setPage(target);
@@ -965,7 +1062,7 @@ export default function App() {
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
-  }, [isAdmin]);
+  }, [isAdmin, isManager, isStaffCodeOnly]);
 
   const handleLogout = async () => {
     setStatOpen(false);
@@ -975,6 +1072,7 @@ export default function App() {
     setSessionActive(false);
     setAuthenticated(false);
     setPasswordRecoveryMode(false);
+    updateLoginChannel('manager');
     setAuthRecord(getAuth());
     setUserProfile(null);
     setAppNotifications([]);
@@ -1608,7 +1706,7 @@ export default function App() {
           setAuthModalOpen(false);
           showToast('Password updated successfully');
         }}
-        onLoginChannelChange={(ch) => setLoginChannel(ch)}
+        onLoginChannelChange={updateLoginChannel}
         onRefreshProfile={() => {
           if (supabase) {
             void supabase.auth.getSession().then(({ data }) => {
@@ -1672,7 +1770,10 @@ export default function App() {
             <img src={shopLogo} alt={state.settings.shop || 'Sakthi Digital Flex'} />
           </div>
           <nav className="nav" aria-label="Primary navigation">
-            {NAV.filter((n) => isAdmin || !ADMIN_PAGES.includes(n.id)).map((n) => {
+            {NAV.filter((n) => {
+              if (n.id === 'rep' && !isManager) return false;
+              return isAdmin || isStaffCodeOnly || !ADMIN_PAGES.includes(n.id);
+            }).map((n) => {
               const isSelected = n.id === page || Boolean(n.sub?.some((s) => s.id === page));
               if (!n.sub) {
                 return (
@@ -1849,15 +1950,25 @@ export default function App() {
                   <Icon name="user" />
                 </div>
                 <div>
-                  <b>{userProfile ? userProfile.fullName : meStaff ? meStaff.name : state.settings.owner}</b>
+                  <b>
+                    {isStaffCodeOnly
+                      ? staffCodeName || 'Staff'
+                      : userProfile
+                        ? userProfile.fullName
+                        : meStaff
+                          ? meStaff.name
+                          : state.settings.owner}
+                  </b>
                   <small>
-                    {userProfile
-                      ? userProfile.role === 'Manager'
-                        ? 'Manager (Admin)'
-                        : 'Executive (Approved)'
-                      : meStaff
-                        ? `Staff · ${meStaff.canEdit ? 'Edit access' : 'Billing only'}`
-                        : 'Owner (Admin)'}
+                    {isStaffCodeOnly
+                      ? 'Admin Login (Staff)'
+                      : userProfile
+                        ? userProfile.role === 'Manager'
+                          ? 'Manager (Admin)'
+                          : 'Executive (Approved)'
+                        : meStaff
+                          ? `Staff · ${meStaff.canEdit ? 'Edit access' : 'Billing only'}`
+                          : 'Owner (Admin)'}
                   </small>
                 </div>
               </div>
@@ -1882,7 +1993,7 @@ export default function App() {
                 </button>
               )}
 
-              {supabaseUser || authRecord ? (
+              {supabaseUser ? (
                 <button type="button" className="btn lo" onClick={() => void handleLogout()} title="Logout">
                   <Icon name="logout" />
                   <span>Logout</span>
@@ -2332,15 +2443,26 @@ export default function App() {
               />
             )}
 
+            {page === 'registrations' && isStaffCodeOnly && (
+              <div className="card">
+                <div className="ct">Registration Requests</div>
+                <p className="mut text-xs">
+                  Signed in via Staff Code. Only <b>Manager Login</b> (email &amp; password) can
+                  view and approve employee registration requests.
+                </p>
+              </div>
+            )}
+
             {page !== 'dashboard' &&
               page !== 'newbill' &&
               page !== 'totalbills' &&
-              page !== 'registrations' && (
+              page !== 'registrations' &&
+              (isManager || !REPORT_PAGES.includes(page)) && (
               <SecondaryPages
                 page={page}
                 state={state}
                 isAdmin={isAdmin}
-                canManageAdminSecret={isManager && loginChannel === 'manager'}
+                canManageAdminSecret={isManager && !isStaffCodeOnly}
                 onGo={go}
                 onOpenModal={(m) => {
                   if (m.type === 'customer' && m.idx != null && !canEditCustomers) {
@@ -2981,8 +3103,8 @@ export default function App() {
         />
       )}
 
-      {/* Auth Setup / Terminal PIN Modal */}
-      {(authModalOpen || (Boolean(authRecord) && !authenticated)) && (
+      {/* Auth Modal */}
+      {authModalOpen && (
         <AuthOverlay
           authReady={authReady}
           supabaseUser={supabaseUser}
@@ -2996,19 +3118,16 @@ export default function App() {
           defaultOwnerName={state.settings.owner}
           logoUrl={state.settings.logoUrl}
           staff={state.staff}
-          onClose={
-            !(Boolean(authRecord) && !authenticated)
-              ? () => {
-                  setAuthModalOpen(false);
-                  setWorkspaceError('');
-                }
-              : undefined
-          }
+          onClose={() => {
+            setAuthModalOpen(false);
+            setWorkspaceError('');
+          }}
           onPasswordRecoveryDone={() => {
             setPasswordRecoveryMode(false);
             setAuthModalOpen(false);
             showToast('Password updated successfully');
           }}
+          onLoginChannelChange={updateLoginChannel}
           onRefreshProfile={() => {
             if (supabase) {
               void supabase.auth.getSession().then(({ data }) => {

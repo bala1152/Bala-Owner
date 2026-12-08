@@ -21,6 +21,26 @@ export interface AuthRequest extends Request {
   profile?: UserProfile;
 }
 
+/**
+ * Checks the already-verified Supabase JWT `amr` claim.
+ * Admin Login (staff code) sessions are minted via magiclink OTP (no `password` method),
+ * whereas Manager sessions authenticate via email + password.
+ */
+export function isStaffCodeJwt(accessToken?: string): boolean {
+  if (!accessToken) return false;
+  try {
+    const parts = accessToken.split('.');
+    if (parts.length !== 3) return false;
+    const payloadJson = Buffer.from(parts[1], 'base64url').toString('utf8');
+    const payload = JSON.parse(payloadJson) as { amr?: Array<{ method?: string }> };
+    if (!Array.isArray(payload.amr) || payload.amr.length === 0) return false;
+    const methods = payload.amr.map((m) => String(m?.method || '').toLowerCase());
+    return methods.includes('otp') && !methods.includes('password');
+  } catch {
+    return false;
+  }
+}
+
 export async function verifyBearerHeader(authHeader?: string): Promise<AuthenticatedUser | null> {
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     return null;
@@ -122,7 +142,7 @@ export const requireManager = async (
   next: NextFunction,
 ): Promise<void> => {
   await requireApprovedAuth(req, res, () => {
-    if (!isApprovedManagerProfile(req.profile)) {
+    if (!isApprovedManagerProfile(req.profile) || isStaffCodeJwt(req.user?.accessToken)) {
       res.status(403).json({
         error: 'Forbidden: Only authorized Managers can perform this action.',
         code: 'MANAGER_REQUIRED',

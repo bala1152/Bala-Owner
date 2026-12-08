@@ -64,7 +64,7 @@ interface AuthOverlayProps {
   onRefreshProfile: () => void;
   onRetryWorkspace: () => void;
   onSupabaseSignOut: () => void;
-  onLoginChannelChange?: (channel: 'manager' | 'admin_secret') => void;
+  onLoginChannelChange?: (channel: 'manager' | 'admin_secret', staffName?: string) => void;
   onClose?: () => void;
   onSuccess: (userKey: string, ownerName?: string) => void;
   onFailLog: (text: string) => void;
@@ -212,13 +212,14 @@ export const AuthOverlay: React.FC<AuthOverlayProps> = ({
         ok?: boolean;
         accessToken?: string;
         refreshToken?: string;
+        staffName?: string;
         error?: string;
       };
       if (!resp.ok || !payload.ok || !payload.accessToken || !payload.refreshToken) {
         throw new Error(payload.error || 'Invalid staff code. Please try again.');
       }
 
-      onLoginChannelChange?.('admin_secret');
+      onLoginChannelChange?.('admin_secret', payload.staffName);
       const { error: sessErr } = await supabase.auth.setSession({
         access_token: payload.accessToken,
         refresh_token: payload.refreshToken,
@@ -497,7 +498,7 @@ export const AuthOverlay: React.FC<AuthOverlayProps> = ({
           <h2>Sakthi Digital Flex</h2>
           <p>
             {authMode === 'admin_secret'
-              ? 'Enter the staff code created in Staff Management to access Admin.'
+              ? 'Enter the staff code created in Add Staff to access Admin.'
               : authMode === 'register'
                 ? 'Register your employee account for Manager approval.'
                 : authMode === 'forgot'
@@ -653,7 +654,7 @@ export const AuthOverlay: React.FC<AuthOverlayProps> = ({
                   </button>
                 </div>
                 <p className="mt-1.5 text-left text-[11px] text-slate-500">
-                  Use the 4–12 digit staff code created by your Manager in Staff Management.
+                  Use the 4–12 digit staff code created by your Manager in Add Staff.
                 </p>
               </div>
 
@@ -971,164 +972,5 @@ export const AuthOverlay: React.FC<AuthOverlayProps> = ({
     );
   }
 
-  if (showResetConfirm) {
-    return (
-      <div id="auth">
-        <div className="ac">
-          <img src={shopLogo} alt="Sakthi Digital Flex" />
-          <h2>Reset Terminal PIN &amp; Data</h2>
-          <p>This resets your shop records and terminal PIN. Type DELETE to continue.</p>
-          <div className="f">
-            <label htmlFor="reset-word">Confirmation</label>
-            <input
-              id="reset-word"
-              className="nm"
-              value={resetWord}
-              onChange={(e) => setResetWord(e.target.value)}
-              placeholder="Type DELETE"
-            />
-          </div>
-          <div className="aerr">{err}</div>
-          <div className="acts">
-            <button
-              type="button"
-              className="btn"
-              onClick={() => {
-                setShowResetConfirm(false);
-                setResetWord('');
-                setErr('');
-              }}
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              className="btn d"
-              onClick={() => {
-                if (resetWord !== 'DELETE') {
-                  setErr('Please type DELETE in uppercase');
-                  return;
-                }
-                onWipeReset();
-              }}
-            >
-              Erase &amp; Reset PIN
-            </button>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  return (
-    <div id="auth" data-testid="auth-overlay">
-      <div className="ac">
-        <img src={shopLogo} alt="Sakthi Digital Flex" />
-        {isSetup ? (
-          <form onSubmit={handleSetup}>
-            <h2>Welcome! Set up terminal PIN</h2>
-            <p>Optional counter PIN · keeps staff &amp; owner views separate</p>
-            <div className="f">
-              <label htmlFor="a_n">Your Name</label>
-              <input
-                id="a_n"
-                className="nm"
-                value={ownerName}
-                onChange={(e) => setOwnerName(e.target.value)}
-              />
-            </div>
-            <div className="f">
-              <label htmlFor="a_p">Create PIN (4–6 digits)</label>
-              <input
-                id="a_p"
-                type="password"
-                inputMode="numeric"
-                maxLength={6}
-                placeholder="••••"
-                value={pin}
-                onChange={(e) => setPin(e.target.value)}
-              />
-            </div>
-            <div className="f">
-              <label htmlFor="a_c">Confirm PIN</label>
-              <input
-                id="a_c"
-                type="password"
-                inputMode="numeric"
-                maxLength={6}
-                placeholder="••••"
-                value={confirmPin}
-                onChange={(e) => setConfirmPin(e.target.value)}
-              />
-            </div>
-            <div className="aerr">{err}</div>
-            <button type="submit" className="btn p">
-              Save &amp; Open App
-            </button>
-            <div className="mt-3">
-              <button type="button" className="linkbtn" onClick={onSupabaseSignOut}>
-                Sign out ({supabaseUser.email || 'Account'})
-              </button>
-            </div>
-          </form>
-        ) : (
-          <form onSubmit={handleLogin}>
-            <h2>{authRecord.name}</h2>
-            <p>Enter PIN to open Sakthi Digital Flex</p>
-            {loginStaff.length > 0 && (
-              <div className="f">
-                <label htmlFor="a_u">Login as</label>
-                <select
-                  id="a_u"
-                  value={userChoice}
-                  onChange={(e) => setUserChoice(e.target.value)}
-                >
-                  <option value="admin">{authRecord.name} (Admin)</option>
-                  {staff.map((s, idx) =>
-                    s.login ? (
-                      <option key={s.id} value={String(idx)}>
-                        {s.name} ({s.role})
-                      </option>
-                    ) : null,
-                  )}
-                </select>
-              </div>
-            )}
-            <div className="f">
-              <label htmlFor="a_p">PIN</label>
-              <input
-                id="a_p"
-                type="password"
-                inputMode="numeric"
-                maxLength={6}
-                placeholder="••••"
-                autoFocus
-                value={pin}
-                onChange={(e) => setPin(e.target.value)}
-              />
-            </div>
-            <div className="aerr">{err}</div>
-            <button type="submit" className="btn p">
-              Unlock
-            </button>
-            <div className="mt-3 flex items-center justify-center gap-4">
-              <button
-                type="button"
-                className="linkbtn"
-                onClick={() => {
-                  setErr('');
-                  setShowResetConfirm(true);
-                }}
-              >
-                Forgot PIN?
-              </button>
-              <button type="button" className="linkbtn" onClick={onSupabaseSignOut}>
-                Sign out
-              </button>
-            </div>
-          </form>
-        )}
-      </div>
-    </div>
-  );
+  return null;
 };

@@ -299,7 +299,7 @@ async function runInitialManagerProvisioning(): Promise<{
         password: managerPassword,
         email_confirm: true,
         user_metadata: {
-          full_name: 'Shop Manager',
+          full_name: 'SharuKhan',
           requested_role: 'Manager',
         },
       });
@@ -380,9 +380,11 @@ async function runInitialManagerProvisioning(): Promise<{
       .eq('id', existingUser.id)
       .maybeSingle();
 
+    const existingName = String(
+      existingProfile?.full_name || existingProfile?.display_name || '',
+    ).trim();
     const preservedName =
-      String(existingProfile?.full_name || existingProfile?.display_name || '').trim() ||
-      'Shop Manager';
+      existingName && existingName.toLowerCase() !== 'shop manager' ? existingName : 'SharuKhan';
 
     const { data: syncedProfile, error: profileError } = await adminClient
       .from('profiles')
@@ -787,7 +789,28 @@ export async function getOrSyncUserProfile(
     }
   }
 
-  return cacheProfile(mapProfileRow(existing as Record<string, unknown>));
+  const mapped = mapProfileRow(existing as Record<string, unknown>);
+  if (
+    isInitialManagerEmail &&
+    (!mapped.fullName.trim() || mapped.fullName.trim().toLowerCase() === 'shop manager')
+  ) {
+    mapped.fullName = 'SharuKhan';
+    if (adminClient) {
+      void adminClient
+        .from('profiles')
+        .update({
+          full_name: 'SharuKhan',
+          display_name: 'SharuKhan',
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', user.id)
+        .then(
+          () => undefined,
+          () => undefined,
+        );
+    }
+  }
+  return cacheProfile(mapped);
 }
 
 export async function listRegistrationProfiles(

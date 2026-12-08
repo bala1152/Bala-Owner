@@ -121,7 +121,6 @@ export const SecondaryPages: React.FC<PagesProps & { page: string }> = ({
   const [previewDesign, setPreviewDesign] = useState<DesignFile | null>(null);
   const [logoUploading, setLogoUploading] = useState(false);
   const [logoUploadErr, setLogoUploadErr] = useState('');
-  const [staffCodeFormOpen, setStaffCodeFormOpen] = useState(false);
   const [settingsForm, setSettingsForm] = useState<AppSettings>(() => ({
     ...state.settings,
     upiId: state.settings.upiId || DEFAULT_UPI_CONFIG.pa,
@@ -1449,177 +1448,19 @@ export const SecondaryPages: React.FC<PagesProps & { page: string }> = ({
   }
 
   if (page === 'staff') {
-    const pend = state.staff.filter((s) => s.req && !s.canEdit).length;
     return (
       <>
         <div className="sh">
           <div>
-            <h2>Staff Management</h2>
-            <p>Team members, login &amp; edit access</p>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            {canManageAdminSecret && (
-              <button
-                type="button"
-                className="btn"
-                onClick={() => {
-                  setStaffCodeFormOpen(true);
-                  window.setTimeout(() => {
-                    document
-                      .getElementById('staff-login-codes-card')
-                      ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-                  }, 40);
-                }}
-              >
-                <Icon name="plus" inline /> Create Staff Code
-              </button>
-            )}
-            <button type="button" className="btn p" onClick={() => onOpenModal({ type: 'staff' })}>
-              <Icon name="plus" inline /> Add Staff
-            </button>
+            <h2>Add Staff</h2>
+            <p>Create login codes for staff to access Admin Login</p>
           </div>
         </div>
-        <div className="k3">
-          <div className="card">
-            <small className="mut">Team size</small>
-            <h2 className="my-1 text-xl font-bold">{state.staff.length}</h2>
-          </div>
-          <div className="card">
-            <small className="mut">Monthly salary total</small>
-            <h2 className="my-1 text-xl font-bold">{money(sum(state.staff, (s) => s.salary))}</h2>
-          </div>
-          <div className="card">
-            <small className="mut">Edit requests pending</small>
-            <h2 className="my-1 text-xl font-bold">{pend}</h2>
-          </div>
-        </div>
-        <div className="card">
-          <p className="mut mb-2.5 text-[13px]">
-            Staff can log in and make bills / print / receive payments. Edit &amp; Delete options stay{' '}
-            <b>locked</b> until you approve them below.
-          </p>
-          {!state.staff.length ? (
-            <div className="empty">No staff added.</div>
-          ) : (
-            <div className="tw">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Name</th>
-                    <th>Role</th>
-                    <th>Mobile</th>
-                    <th>Salary</th>
-                    <th>Joining / Salary Date</th>
-                    <th>Login</th>
-                    <th>Edit Access</th>
-                    <th />
-                  </tr>
-                </thead>
-                <tbody>
-                  {state.staff.map((s, idx) => {
-                    const parsedJoin = parseYmd(s.joined);
-                    const dueToday = isSalaryDueOnDate(s, today());
-                    return (
-                    <tr key={s.id}>
-                      <td>
-                        <b>{s.name}</b>
-                      </td>
-                      <td>{s.role}</td>
-                      <td>{s.phone}</td>
-                      <td>{money(s.salary)}</td>
-                      <td>
-                        <div>{fmtD(s.joined)}</div>
-                        {parsedJoin && (
-                          <small className="mut">
-                            {dayOrdinal(parsedJoin.day)} monthly
-                            {dueToday && (
-                              <span className="bd o ml-1.5">Salary Due Today</span>
-                            )}
-                          </small>
-                        )}
-                      </td>
-                      <td>
-                        {s.login ? (
-                          <span className="bd g">
-                            <Icon name="check" inline /> PIN set
-                          </span>
-                        ) : (
-                          <span className="bd n">No login</span>
-                        )}
-                      </td>
-                      <td>
-                        {s.canEdit ? (
-                          <div className="flex items-center gap-1">
-                            <span className="bd g">
-                              <Icon name="unlock" inline /> Allowed
-                            </span>
-                            <button type="button" className="btn s" onClick={() => onToggleStaffEdit(idx)}>
-                              Revoke
-                            </button>
-                          </div>
-                        ) : s.req ? (
-                          <div className="flex items-center gap-1">
-                            <span className="bd o">
-                              <Icon name="hourglass" inline /> Requested
-                            </span>
-                            <button
-                              type="button"
-                              className="btn s p"
-                              onClick={() => onToggleStaffEdit(idx)}
-                            >
-                              Approve
-                            </button>
-                            <button type="button" className="btn s" onClick={() => onRejectStaffReq(idx)}>
-                              Reject
-                            </button>
-                          </div>
-                        ) : (
-                          <div className="flex items-center gap-1">
-                            <span className="bd n">
-                              <Icon name="padlock" inline /> Locked
-                            </span>
-                            <button type="button" className="btn s" onClick={() => onToggleStaffEdit(idx)}>
-                              Allow
-                            </button>
-                          </div>
-                        )}
-                      </td>
-                      <td>
-                        <div className="flex gap-1">
-                          <button
-                            type="button"
-                            className="btn s"
-                            onClick={() => onOpenModal({ type: 'staff', idx })}
-                          >
-                            Edit
-                          </button>
-                          <button
-                            type="button"
-                            className="btn s d"
-                            aria-label={`Delete ${s.name}`}
-                            onClick={() => onDeleteStaff(idx)}
-                          >
-                            <Icon name="trash" inline className="o" />
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </div>
-        {isAdmin && (
-          <AdminSecretCard
-            canManage={canManageAdminSecret}
-            staffList={state.staff.map((s) => ({ id: String(s.id), name: s.name, role: s.role }))}
-            onToast={onToast}
-            formOpen={staffCodeFormOpen}
-            onFormOpenChange={setStaffCodeFormOpen}
-          />
-        )}
+        <AdminSecretCard
+          canManage={canManageAdminSecret}
+          staffList={state.staff.map((s) => ({ id: String(s.id), name: s.name, role: s.role }))}
+          onToast={onToast}
+        />
       </>
     );
   }
@@ -1884,9 +1725,6 @@ export const SecondaryPages: React.FC<PagesProps & { page: string }> = ({
               }}
             >
               Save Settings
-            </button>
-            <button type="button" className="btn" onClick={() => onOpenModal({ type: 'changePin' })}>
-              Change PIN
             </button>
             <button type="button" className="btn" onClick={onBackup}>
               Export Backup

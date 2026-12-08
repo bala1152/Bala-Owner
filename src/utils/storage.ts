@@ -214,7 +214,7 @@ export function createSeedState(): AppState {
     demo: true,
     settings: {
       shop: 'Sakthi Digital Flex',
-      owner: 'SHARUKHAN.S',
+      owner: 'SharuKhan',
       phone: '7094949064',
       whatsapp: '7094949064',
       alt: '9626505233',

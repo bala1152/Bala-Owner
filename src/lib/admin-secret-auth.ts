@@ -403,7 +403,7 @@ export async function loginWithAdminSecretCode(
   if (!codes.length) {
     throw new HttpError(
       403,
-      'No staff code is created yet. Ask the Manager to create a staff code in Staff Management.',
+      'No staff code is created yet. Ask the Manager to create a staff code in Add Staff.',
       'SECRET_NOT_CONFIGURED',
     );
   }
