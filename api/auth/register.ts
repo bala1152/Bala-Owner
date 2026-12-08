@@ -1,9 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import {
-  ensureInitialManagerProvisioned,
-  HttpError,
-  registerUserAccount,
-} from '../../src/lib/supabase-auth-admin.ts';
+import { HttpError, registerUserAccount } from '../../src/lib/supabase-auth-admin.ts';
 import { getSupabaseServerStatus } from '../../src/lib/supabase-server.ts';
 import { readJsonBody, sendJson } from '../_cloudinary.ts';
 
@@ -25,8 +21,6 @@ export default async function handler(
   }
 
   try {
-    // Ensure initial Manager exists before notifying managers of a new signup
-    await ensureInitialManagerProvisioned();
     const body = await readJsonBody(req);
     const result = await registerUserAccount({
       fullName: typeof body.fullName === 'string' ? body.fullName : '',
@@ -41,7 +35,7 @@ export default async function handler(
       sendJson(res, error.status, { error: error.message, code: error.code });
       return;
     }
-    console.error('POST /api/auth/register failed:', error);
+    console.error('POST /api/auth/register failed:', error instanceof Error ? error.message : 'unknown');
     sendJson(res, 500, { error: 'Unable to complete registration. Please try again.' });
   }
 }

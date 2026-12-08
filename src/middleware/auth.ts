@@ -1,6 +1,11 @@
 import type { NextFunction, Request, Response } from 'express';
 import { getOrSyncUserProfile, HttpError } from '../lib/supabase-auth-admin.ts';
-import { getSupabaseServerStatus, verifySupabaseAccessToken } from '../lib/supabase-server.ts';
+import {
+  getSupabaseServerStatus,
+  isTimeoutOrUpstreamError,
+  SupabaseUpstreamError,
+  verifySupabaseAccessToken,
+} from '../lib/supabase-server.ts';
 import type { UserProfile } from '../types/auth.ts';
 import { evaluateAccessGate, isApprovedManagerProfile } from '../utils/rbac.ts';
 
@@ -51,6 +56,17 @@ export const requireAuth = async (
     req.user = user;
     next();
   } catch (error) {
+    if (error instanceof SupabaseUpstreamError) {
+      res.status(error.status).json({ error: error.message, code: error.code });
+      return;
+    }
+    if (isTimeoutOrUpstreamError(error)) {
+      res.status(504).json({
+        error: 'Supabase authentication service timed out. Please retry in a moment.',
+        code: 'SUPABASE_TIMEOUT',
+      });
+      return;
+    }
     console.error('Error verifying Supabase session token:', error);
     res.status(401).json({ error: 'Unauthorized: Invalid or expired session' });
   }
@@ -82,6 +98,13 @@ export const requireApprovedAuth = async (
     } catch (error) {
       if (error instanceof HttpError) {
         res.status(error.status).json({ error: error.message, code: error.code });
+        return;
+      }
+      if (error instanceof SupabaseUpstreamError || isTimeoutOrUpstreamError(error)) {
+        res.status(504).json({
+          error: 'Database service timed out while checking your account status. Please retry.',
+          code: 'SUPABASE_TIMEOUT',
+        });
         return;
       }
       console.error('Approval gate check failed:', error);

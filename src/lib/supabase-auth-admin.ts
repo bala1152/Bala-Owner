@@ -18,6 +18,7 @@ import {
   createAdminSupabaseClient,
   createAnonSupabaseClient,
   createUserScopedSupabaseClient,
+  isTimeoutOrUpstreamError,
 } from './supabase-server.ts';
 
 export class HttpError extends Error {
@@ -693,6 +694,13 @@ export async function getOrSyncUserProfile(
         500,
         'Role approval schema is not initialized yet. Run supabase/migrations/003_rbac_approval_notifications.sql in your Supabase SQL Editor.',
         'SCHEMA_MISSING',
+      );
+    }
+    if (isTimeoutOrUpstreamError(error)) {
+      throw new HttpError(
+        504,
+        'Supabase database timed out while checking your account profile. Please wait a moment and click Retry.',
+        'SUPABASE_TIMEOUT',
       );
     }
     throw new HttpError(500, 'Unable to load user profile.');

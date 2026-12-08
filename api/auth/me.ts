@@ -1,12 +1,15 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
-  ensureInitialManagerProvisioned,
   getOrSyncUserProfile,
   HttpError,
   listRegistrationProfiles,
   listUserNotifications,
 } from '../../src/lib/supabase-auth-admin.ts';
-import { getSupabaseServerStatus } from '../../src/lib/supabase-server.ts';
+import {
+  getSupabaseServerStatus,
+  isTimeoutOrUpstreamError,
+  SupabaseUpstreamError,
+} from '../../src/lib/supabase-server.ts';
 import { verifyBearerHeader } from '../../src/middleware/auth.ts';
 import { evaluateAccessGate, isApprovedManagerProfile } from '../../src/utils/rbac.ts';
 import { sendJson } from '../_cloudinary.ts';
@@ -26,8 +29,8 @@ export default async function handler(
     return;
   }
 
+  const startedAt = Date.now();
   try {
-    void ensureInitialManagerProvisioned();
     const user = await verifyBearerHeader(req.headers.authorization);
     if (!user) {
       sendJson(res, 401, { error: 'Unauthorized: Please sign in to continue.' });
@@ -39,9 +42,15 @@ export default async function handler(
     const isMgr = isApprovedManagerProfile(profile);
 
     const [notifRes, regRes] = await Promise.all([
-      listUserNotifications(user),
-      isMgr ? listRegistrationProfiles(user, 'Pending') : Promise.resolve(null),
+      listUserNotifications(user).catch(() => ({ notifications: [], unreadCount: 0 })),
+      isMgr
+        ? listRegistrationProfiles(user, 'Pending').catch(() => null)
+        : Promise.resolve(null),
     ]);
+
+    console.info(
+      `[api/auth/me] ok status=${profile.approvalStatus} role=${profile.role} ms=${Date.now() - startedAt}`,
+    );
 
     sendJson(res, 200, {
       profile,
@@ -52,11 +61,26 @@ export default async function handler(
       notifications: notifRes.notifications,
     });
   } catch (error) {
+    const elapsedMs = Date.now() - startedAt;
     if (error instanceof HttpError) {
+      console.warn(`[api/auth/me] http=${error.status} code=${error.code || 'none'} ms=${elapsedMs}`);
       sendJson(res, error.status, { error: error.message, code: error.code });
       return;
     }
-    console.error('GET /api/auth/me failed:', error);
+    if (error instanceof SupabaseUpstreamError) {
+      console.error(`[api/auth/me] upstream=${error.status} code=${error.code} ms=${elapsedMs}`);
+      sendJson(res, error.status, { error: error.message, code: error.code });
+      return;
+    }
+    if (isTimeoutOrUpstreamError(error)) {
+      console.error(`[api/auth/me] timeout ms=${elapsedMs}`);
+      sendJson(res, 504, {
+        error: 'Supabase database timed out while verifying your account. Please retry in a moment.',
+        code: 'SUPABASE_TIMEOUT',
+      });
+      return;
+    }
+    console.error(`[api/auth/me] error ms=${elapsedMs}:`, error instanceof Error ? error.message : 'unknown');
     sendJson(res, 500, { error: 'Unable to load account profile.' });
   }
 }

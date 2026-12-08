@@ -1,6 +1,10 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { getOrSyncUserProfile, HttpError } from '../src/lib/supabase-auth-admin.ts';
-import { getSupabaseServerStatus } from '../src/lib/supabase-server.ts';
+import {
+  getSupabaseServerStatus,
+  isTimeoutOrUpstreamError,
+  SupabaseUpstreamError,
+} from '../src/lib/supabase-server.ts';
 import {
   loadUserWorkspace,
   saveUserWorkspace,
@@ -21,11 +25,25 @@ export default async function handler(
     return;
   }
 
+  const startedAt = Date.now();
   let authenticatedUser;
   try {
     authenticatedUser = await verifyBearerHeader(req.headers.authorization);
   } catch (error) {
-    console.error('Workspace auth verification failed:', error);
+    if (error instanceof SupabaseUpstreamError) {
+      console.error(`[api/workspace] auth upstream=${error.status} ms=${Date.now() - startedAt}`);
+      sendJson(res, error.status, { error: error.message, code: error.code });
+      return;
+    }
+    if (isTimeoutOrUpstreamError(error)) {
+      console.error(`[api/workspace] auth timeout ms=${Date.now() - startedAt}`);
+      sendJson(res, 504, {
+        error: 'Supabase authentication timed out. Please retry in a moment.',
+        code: 'SUPABASE_TIMEOUT',
+      });
+      return;
+    }
+    console.error('Workspace auth verification failed:', error instanceof Error ? error.message : 'unknown');
     sendJson(res, 401, { error: 'Unauthorized: Invalid session' });
     return;
   }
@@ -76,11 +94,20 @@ export default async function handler(
     res.setHeader('Allow', 'GET, POST, PUT');
     sendJson(res, 405, { error: 'Method not allowed' });
   } catch (error) {
+    const elapsedMs = Date.now() - startedAt;
     if (error instanceof HttpError) {
       sendJson(res, error.status, { error: error.message, code: error.code });
       return;
     }
-    console.error('Workspace API error:', error);
+    if (error instanceof SupabaseUpstreamError || isTimeoutOrUpstreamError(error)) {
+      console.error(`[api/workspace] timeout ms=${elapsedMs}`);
+      sendJson(res, 504, {
+        error: 'Database request timed out. Please retry in a moment.',
+        code: 'SUPABASE_TIMEOUT',
+      });
+      return;
+    }
+    console.error(`[api/workspace] error ms=${elapsedMs}:`, error instanceof Error ? error.message : 'unknown');
     sendJson(res, 500, {
       error: error instanceof Error ? error.message : 'Database request failed.',
     });

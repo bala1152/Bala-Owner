@@ -21,7 +21,12 @@ import {
   reviewRegistrationProfile,
 } from './src/lib/supabase-auth-admin.ts';
 import { cancelUserBill, fetchUserTotalBills } from './src/lib/supabase-bills.ts';
-import { getPublicSupabaseConfig, getSupabaseServerStatus } from './src/lib/supabase-server.ts';
+import {
+  getPublicSupabaseConfig,
+  getSupabaseServerStatus,
+  isTimeoutOrUpstreamError,
+  SupabaseUpstreamError,
+} from './src/lib/supabase-server.ts';
 import {
   loadUserWorkspace,
   saveUserWorkspace,
@@ -133,16 +138,22 @@ async function startServer() {
 
   // Authenticated profile + access gate check (accessible to Pending/Rejected/Suspended so UI shows exact status)
   app.get('/api/auth/me', requireAuth, async (req: AuthRequest, res) => {
+    const startedAt = Date.now();
     try {
-      void ensureInitialManagerProvisioned();
       const profile = await getOrSyncUserProfile(req.user!, { bypassCache: true });
       const gate = evaluateAccessGate(profile);
       const isMgr = isApprovedManagerProfile(profile);
 
       const [notifRes, regRes] = await Promise.all([
-        listUserNotifications(req.user!),
-        isMgr ? listRegistrationProfiles(req.user!, 'Pending') : Promise.resolve(null),
+        listUserNotifications(req.user!).catch(() => ({ notifications: [], unreadCount: 0 })),
+        isMgr
+          ? listRegistrationProfiles(req.user!, 'Pending').catch(() => null)
+          : Promise.resolve(null),
       ]);
+
+      console.info(
+        `[api/auth/me] ok status=${profile.approvalStatus} role=${profile.role} ms=${Date.now() - startedAt}`,
+      );
 
       res.setHeader('Cache-Control', 'no-store');
       res.json({
@@ -154,11 +165,20 @@ async function startServer() {
         notifications: notifRes.notifications,
       });
     } catch (error) {
+      const elapsedMs = Date.now() - startedAt;
       if (error instanceof HttpError) {
         res.status(error.status).json({ error: error.message, code: error.code });
         return;
       }
-      console.error('GET /api/auth/me failed:', error);
+      if (error instanceof SupabaseUpstreamError || isTimeoutOrUpstreamError(error)) {
+        console.error(`[api/auth/me] timeout ms=${elapsedMs}`);
+        res.status(504).json({
+          error: 'Supabase database timed out while verifying your account. Please retry in a moment.',
+          code: 'SUPABASE_TIMEOUT',
+        });
+        return;
+      }
+      console.error(`[api/auth/me] error ms=${elapsedMs}:`, error instanceof Error ? error.message : 'unknown');
       res.status(500).json({ error: 'Unable to load account profile.' });
     }
   });

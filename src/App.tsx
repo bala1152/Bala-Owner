@@ -37,6 +37,29 @@ const UpiPayModal = lazy(() =>
 );
 
 const CLOUD_SYNCED_UID_KEY = 'sakthi_cloud_synced_uid';
+const AUTH_ME_TIMEOUT_MS = 12_000;
+const WORKSPACE_TIMEOUT_MS = 15_000;
+const SESSION_BOOT_TIMEOUT_MS = 8_000;
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  timeoutMessage: string,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') {
+      throw new Error(timeoutMessage);
+    }
+    throw new Error('Network error: Unable to reach the server. Check your connection and try again.');
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
 import type { AppNotification, UserProfile } from './types/auth.ts';
 import type {
   AppSettings,
@@ -300,6 +323,7 @@ export default function App() {
     }
 
     const run = (async () => {
+      const startedAt = Date.now();
       setWorkspaceLoading(true);
       setWorkspaceError('');
       try {
@@ -324,25 +348,37 @@ export default function App() {
           }
         }
 
-        const resp = await fetch('/api/workspace', {
-          method: localMigrationSeed ? 'POST' : 'GET',
-          cache: 'no-store',
-          headers: {
-            ...(localMigrationSeed ? { 'Content-Type': 'application/json' } : {}),
-            Authorization: `Bearer ${session.access_token}`,
+        const resp = await fetchWithTimeout(
+          '/api/workspace',
+          {
+            method: localMigrationSeed ? 'POST' : 'GET',
+            cache: 'no-store',
+            headers: {
+              ...(localMigrationSeed ? { 'Content-Type': 'application/json' } : {}),
+              Authorization: `Bearer ${session.access_token}`,
+            },
+            ...(localMigrationSeed
+              ? { body: JSON.stringify({ workspace: localMigrationSeed }) }
+              : {}),
           },
-          ...(localMigrationSeed
-            ? { body: JSON.stringify({ workspace: localMigrationSeed }) }
-            : {}),
-        });
+          WORKSPACE_TIMEOUT_MS,
+          'Workspace loading timed out. Your Supabase database may be waking up — click Retry.',
+        );
         const payload = (await resp.json().catch(() => ({}))) as {
           workspace?: AppState;
           error?: string;
         };
         if (!resp.ok || !payload.workspace) {
-          throw new Error(payload.error || 'Unable to load your workspace. Please try again.');
+          console.warn(`[workspace] failed status=${resp.status} ms=${Date.now() - startedAt}`);
+          throw new Error(
+            resp.status === 504 || resp.status === 503
+              ? payload.error ||
+                  'Database service is temporarily slow or restarting. Please wait a moment and click Retry.'
+              : payload.error || 'Unable to load your workspace. Please try again.',
+          );
         }
 
+        console.info(`[workspace] loaded ms=${Date.now() - startedAt}`);
         const synced = syncStaffSalaryNotifications(payload.workspace, today());
         const finalState = synced.nextState;
         saveState(finalState);
@@ -400,6 +436,7 @@ export default function App() {
       }
 
       const run = (async () => {
+        const startedAt = Date.now();
         setProfileLoading(true);
         setProfileError('');
         try {
@@ -420,12 +457,51 @@ export default function App() {
             ? loadCloudWorkspace(session).catch(() => undefined)
             : null;
 
-          const resp = await fetch('/api/auth/me', {
-            cache: 'no-store',
-            headers: {
-              Authorization: `Bearer ${session.access_token}`,
-            },
-          });
+          const callAuthMe = async (accessToken: string) =>
+            fetchWithTimeout(
+              '/api/auth/me',
+              {
+                cache: 'no-store',
+                headers: {
+                  Authorization: `Bearer ${accessToken}`,
+                },
+              },
+              AUTH_ME_TIMEOUT_MS,
+              'Account verification timed out. Supabase may be waking up or temporarily unreachable — click Retry.',
+            );
+
+          let activeSession = session;
+          let resp = await callAuthMe(activeSession.access_token);
+
+          // On genuine 401 (expired token), attempt one silent refresh before signing out
+          if (resp.status === 401 && supabase) {
+            console.warn('[auth] /api/auth/me returned 401; attempting session refresh');
+            const refreshed = await Promise.race([
+              supabase.auth.refreshSession(),
+              new Promise<{ data: { session: null }; error: Error }>((resolve) =>
+                window.setTimeout(
+                  () => resolve({ data: { session: null }, error: new Error('refresh_timeout') }),
+                  6_000,
+                ),
+              ),
+            ]).catch(() => ({ data: { session: null }, error: new Error('refresh_failed') }));
+
+            if (refreshed.data?.session) {
+              activeSession = refreshed.data.session;
+              resp = await callAuthMe(activeSession.access_token);
+            } else {
+              await supabase.auth.signOut().catch(() => undefined);
+              showToast('Your session expired. Please sign in again.');
+              return;
+            }
+          }
+
+          if (resp.status === 401 && supabase) {
+            await supabase.auth.signOut().catch(() => undefined);
+            showToast('Your session expired. Please sign in again.');
+            return;
+          }
+
           const payload = (await resp.json().catch(() => ({}))) as {
             profile?: UserProfile;
             accessAllowed?: boolean;
@@ -434,9 +510,23 @@ export default function App() {
             notifications?: AppNotification[];
             error?: string;
           };
+
           if (!resp.ok || !payload.profile) {
-            throw new Error(payload.error || 'Unable to verify your account status.');
+            console.warn(`[auth] /api/auth/me failed status=${resp.status} ms=${Date.now() - startedAt}`);
+            if (resp.status === 504 || resp.status === 503) {
+              throw new Error(
+                payload.error ||
+                  'Supabase authentication/database is temporarily slow or unavailable. Please wait a moment and click Retry.',
+              );
+            }
+            throw new Error(
+              payload.error || 'Account profile could not be verified. Please click Retry.',
+            );
           }
+
+          console.info(
+            `[auth] verified role=${payload.profile.role} status=${payload.profile.approvalStatus} ms=${Date.now() - startedAt}`,
+          );
 
           setUserProfile(payload.profile);
           setAppNotifications(Array.isArray(payload.notifications) ? payload.notifications : []);
@@ -448,10 +538,10 @@ export default function App() {
           }
 
           if (payload.accessAllowed && shouldLoadWorkspace) {
-            if (workspacePromise) {
+            if (workspacePromise && activeSession === session) {
               await workspacePromise;
             } else if (loadedUidRef.current !== uid) {
-              await loadCloudWorkspace(session);
+              await loadCloudWorkspace(activeSession);
             }
           } else if (!payload.accessAllowed) {
             loadedUidRef.current = null;
@@ -459,8 +549,14 @@ export default function App() {
             setWorkspaceError('');
           }
         } catch (error) {
+          console.warn(
+            `[auth] verification error ms=${Date.now() - startedAt}:`,
+            error instanceof Error ? error.message : 'unknown',
+          );
           setProfileError(
-            error instanceof Error ? error.message : 'Unable to verify your account status.',
+            error instanceof Error
+              ? error.message
+              : 'Unable to verify your account status. Please click Retry.',
           );
         } finally {
           setProfileLoading(false);
@@ -473,7 +569,7 @@ export default function App() {
       profileInFlightRef.current = { uid, promise: run };
       return run;
     },
-    [loadCloudWorkspace],
+    [loadCloudWorkspace, showToast],
   );
 
   const refreshNotifications = useCallback(async () => {
@@ -570,11 +666,27 @@ export default function App() {
     };
 
     const bootAuth = async () => {
-      if (shouldClearUnrememberedSession()) {
-        await client.auth.signOut().catch(() => undefined);
+      try {
+        if (shouldClearUnrememberedSession()) {
+          await Promise.race([
+            client.auth.signOut().catch(() => undefined),
+            new Promise((resolve) => window.setTimeout(resolve, 4_000)),
+          ]);
+        }
+        const sessionRes = await Promise.race([
+          client.auth.getSession(),
+          new Promise<{ data: { session: null } }>((resolve) =>
+            window.setTimeout(() => {
+              console.warn('[auth] getSession timed out during boot');
+              resolve({ data: { session: null } });
+            }, SESSION_BOOT_TIMEOUT_MS),
+          ),
+        ]);
+        applySession(sessionRes.data.session ?? null, 'BOOT');
+      } catch (err) {
+        console.warn('[auth] bootAuth error:', err instanceof Error ? err.message : 'unknown');
+        applySession(null, 'BOOT');
       }
-      const { data } = await client.auth.getSession();
-      applySession(data.session ?? null, 'BOOT');
     };
 
     void bootAuth();
@@ -1415,7 +1527,13 @@ export default function App() {
           if (supabase) {
             void supabase.auth.getSession().then(({ data }) => {
               if (data.session) {
-                void loadUserProfileAndGate(data.session, { loadWorkspaceIfAllowed: true });
+                void loadUserProfileAndGate(data.session, {
+                  loadWorkspaceIfAllowed: true,
+                  force: true,
+                });
+              } else {
+                setSupabaseUser(null);
+                setProfileError('');
               }
             });
           }
@@ -2710,7 +2828,13 @@ export default function App() {
             if (supabase) {
               void supabase.auth.getSession().then(({ data }) => {
                 if (data.session) {
-                  void loadUserProfileAndGate(data.session, { loadWorkspaceIfAllowed: true });
+                  void loadUserProfileAndGate(data.session, {
+                    loadWorkspaceIfAllowed: true,
+                    force: true,
+                  });
+                } else {
+                  setSupabaseUser(null);
+                  setProfileError('');
                 }
               });
             }

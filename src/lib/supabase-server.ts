@@ -80,6 +80,69 @@ export function getSupabaseServerStatus(): {
   };
 }
 
+const SUPABASE_FETCH_TIMEOUT_MS = 9_000;
+
+export class SupabaseUpstreamError extends Error {
+  status: number;
+  code: string;
+
+  constructor(status: number, message: string, code: string) {
+    super(message);
+    this.name = 'SupabaseUpstreamError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export function isTimeoutOrUpstreamError(error: unknown): boolean {
+  if (error instanceof SupabaseUpstreamError) return true;
+  if (!error || typeof error !== 'object') return false;
+  const err = error as { name?: unknown; message?: unknown; status?: unknown; cause?: unknown };
+  const name = String(err.name || '');
+  const msg = String(err.message || '').toLowerCase();
+  const status = typeof err.status === 'number' ? err.status : 0;
+  return (
+    name === 'AbortError' ||
+    name === 'TimeoutError' ||
+    status === 502 ||
+    status === 503 ||
+    status === 504 ||
+    msg.includes('gateway timeout') ||
+    msg.includes('timed out') ||
+    msg.includes('aborted') ||
+    msg.includes('fetch failed') ||
+    msg.includes('networkerror') ||
+    msg.includes('econnreset') ||
+    msg.includes('etimedout')
+  );
+}
+
+function createTimedFetch(timeoutMs = SUPABASE_FETCH_TIMEOUT_MS): typeof fetch {
+  return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const controller = new AbortController();
+    const externalSignal = init?.signal;
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort();
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(input, { ...init, signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+    }
+  };
+}
+
+const timedFetch = createTimedFetch(SUPABASE_FETCH_TIMEOUT_MS);
+
 export function createAnonSupabaseClient(): SupabaseClient {
   const { url, anonKey } = getSupabaseServerConfig();
   if (!url || !anonKey) {
@@ -94,6 +157,9 @@ export function createAnonSupabaseClient(): SupabaseClient {
     auth: {
       persistSession: false,
       autoRefreshToken: false,
+    },
+    global: {
+      fetch: timedFetch,
     },
   });
   return cachedAnonClient;
@@ -110,6 +176,7 @@ export function createUserScopedSupabaseClient(accessToken: string): SupabaseCli
       autoRefreshToken: false,
     },
     global: {
+      fetch: timedFetch,
       headers: {
         Authorization: `Bearer ${accessToken}`,
       },
@@ -136,6 +203,9 @@ export function createAdminSupabaseClient(): SupabaseClient | null {
       persistSession: false,
       autoRefreshToken: false,
     },
+    global: {
+      fetch: timedFetch,
+    },
   });
   return cachedAdminClient;
 }
@@ -155,9 +225,43 @@ export async function verifySupabaseAccessToken(accessToken: string): Promise<{
     verifiedTokenCache.delete(tokenHash);
   }
 
+  const startedAt = Date.now();
   const authClient = createAnonSupabaseClient();
-  const { data, error } = await authClient.auth.getUser(accessToken);
-  if (error || !data.user) {
+  let data: { user: { id: string; email?: string; user_metadata?: unknown } | null } = {
+    user: null,
+  };
+  let error: unknown = null;
+  try {
+    const res = await authClient.auth.getUser(accessToken);
+    data = res.data;
+    error = res.error;
+  } catch (thrown) {
+    const elapsedMs = Date.now() - startedAt;
+    console.error(`[auth] supabase.auth.getUser threw after ${elapsedMs}ms`);
+    if (isTimeoutOrUpstreamError(thrown)) {
+      throw new SupabaseUpstreamError(
+        504,
+        'Supabase authentication service timed out. Please wait a moment and click Retry.',
+        'SUPABASE_TIMEOUT',
+      );
+    }
+    throw thrown;
+  }
+
+  if (error) {
+    const elapsedMs = Date.now() - startedAt;
+    if (isTimeoutOrUpstreamError(error)) {
+      console.error(`[auth] supabase.auth.getUser upstream timeout/5xx after ${elapsedMs}ms`);
+      throw new SupabaseUpstreamError(
+        504,
+        'Supabase authentication service is temporarily unresponsive. Please click Retry in a moment.',
+        'SUPABASE_TIMEOUT',
+      );
+    }
+    return null;
+  }
+
+  if (!data.user) {
     return null;
   }
   const meta = data.user.user_metadata as Record<string, unknown> | undefined;

@@ -1,5 +1,5 @@
 import type { User } from '@supabase/supabase-js';
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { isSupabaseConfigured, supabase } from '../lib/supabase.ts';
 import type { UserProfile, UserRole } from '../types/auth.ts';
 import type { AuthRecord, StaffMember } from '../types/billing.ts';
@@ -120,6 +120,16 @@ export const AuthOverlay: React.FC<AuthOverlayProps> = ({
   const [lockUntil, setLockUntil] = useState(0);
   const [showResetConfirm, setShowResetConfirm] = useState(false);
   const [resetWord, setResetWord] = useState('');
+  const [slowVerify, setSlowVerify] = useState(false);
+
+  useEffect(() => {
+    if (!supabaseUser || !profileLoading || userProfile) {
+      setSlowVerify(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setSlowVerify(true), 4_000);
+    return () => window.clearTimeout(timer);
+  }, [supabaseUser, profileLoading, userProfile]);
 
   const loginStaff = staff.filter((s) => s.login);
 
@@ -143,11 +153,24 @@ export const AuthOverlay: React.FC<AuthOverlayProps> = ({
     setAuthBusy(true);
     try {
       setRememberPreference(rememberMe);
-      const { error } = await supabase.auth.signInWithPassword({
-        email: cleanEmail,
-        password,
-      });
-      if (error) throw error;
+      const result = await Promise.race([
+        supabase.auth.signInWithPassword({
+          email: cleanEmail,
+          password,
+        }),
+        new Promise<never>((_, reject) =>
+          window.setTimeout(
+            () =>
+              reject(
+                new Error(
+                  'Login request timed out. Supabase may be waking up — please try again in a moment.',
+                ),
+              ),
+            15_000,
+          ),
+        ),
+      ]);
+      if (result.error) throw result.error;
     } catch (error) {
       setErr(
         error instanceof Error ? error.message : 'Login failed. Please check your credentials.',
@@ -680,20 +703,38 @@ export const AuthOverlay: React.FC<AuthOverlayProps> = ({
           <img src={shopLogo} alt="Sakthi Digital Flex" />
           <h2>Verifying Account</h2>
           <p>Checking role &amp; approval status for {supabaseUser.email || 'your account'}...</p>
+          {slowVerify && (
+            <div className="mt-3">
+              <p className="text-xs text-slate-500 mb-3">
+                This is taking longer than usual. The server or database may be waking up.
+              </p>
+              <button type="button" className="btn p" onClick={onRefreshProfile}>
+                Retry Verification
+              </button>
+              <div className="mt-3">
+                <button type="button" className="linkbtn" onClick={onSupabaseSignOut}>
+                  Sign out ({supabaseUser.email || 'Account'})
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       </div>
     );
   }
 
-  if (profileError && !userProfile) {
+  if ((profileError || !userProfile) && supabaseUser) {
     return (
       <div id="auth" data-testid="auth-overlay">
         <div className="ac">
           <img src={shopLogo} alt="Sakthi Digital Flex" />
-          <h2>Account Setup Needed</h2>
-          <p>{profileError}</p>
+          <h2>Account Verification Failed</h2>
+          <p>
+            {profileError ||
+              'Unable to load your account profile right now. Please click Retry or sign in again.'}
+          </p>
           <button type="button" className="btn p" onClick={onRefreshProfile}>
-            Try Again
+            Retry
           </button>
           <div className="mt-3">
             <button type="button" className="linkbtn" onClick={onSupabaseSignOut}>
