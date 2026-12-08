@@ -163,7 +163,7 @@ function isAutostartMode(): boolean {
 }
 
 export default function App() {
-  const [state, setState] = useState<AppState>(() => createEmptyState());
+  const [state, setState] = useState<AppState>(() => loadState());
   const latestStateRef = useRef<AppState>(state);
   const loadedUidRef = useRef<string | null>(null);
   const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
@@ -171,13 +171,21 @@ export default function App() {
   const [authReady, setAuthReady] = useState(!supabase);
   const [supabaseUser, setSupabaseUser] = useState<User | null>(null);
   const [passwordRecoveryMode, setPasswordRecoveryMode] = useState(false);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
   const [workspaceLoading, setWorkspaceLoading] = useState(false);
   const [workspaceError, setWorkspaceError] = useState('');
   const [workspaceLoaded, setWorkspaceLoaded] = useState(false);
   const [saveTick, setSaveTick] = useState(0);
 
   const [authRecord, setAuthRecord] = useState(() => getAuth());
-  const [authenticated, setAuthenticated] = useState<boolean>(false);
+  const [authenticated, setAuthenticated] = useState<boolean>(() => {
+    const localPin = getAuth();
+    if (!localPin || isAutostartMode() || isSessionActive()) {
+      setSessionActive(true);
+      return true;
+    }
+    return false;
+  });
   const [curUser, setCurUser] = useState<string>(() => (isAutostartMode() ? 'admin' : getSessionUser()));
 
   const [page, setPage] = useState<string>(() => {
@@ -291,6 +299,7 @@ export default function App() {
         setCurUser(localPinAuth && !isAutostartMode() ? getSessionUser() : 'admin');
         setAuthRecord(localPinAuth);
         setAuthenticated(true);
+        setAuthModalOpen(false);
       } else {
         setAuthRecord(localPinAuth);
         setAuthenticated(false);
@@ -330,10 +339,14 @@ export default function App() {
         setWorkspaceLoaded(false);
         setWorkspaceLoading(false);
         setWorkspaceError('');
-        setAuthenticated(false);
-        const empty = createEmptyState();
-        latestStateRef.current = empty;
-        setState(empty);
+        const localData = loadState();
+        latestStateRef.current = localData;
+        setState(localData);
+        const localPin = getAuth();
+        setAuthRecord(localPin);
+        if (!localPin || isAutostartMode() || isSessionActive()) {
+          setAuthenticated(true);
+        }
         return;
       }
       if (loadedUidRef.current !== session.user.id) {
@@ -457,7 +470,6 @@ export default function App() {
   }, [handleUndoTrash, isAdmin, state.trash]);
 
   useEffect(() => {
-    if (!workspaceLoaded) return;
     const syncSalary = () => {
       commitState((prev) => syncStaffSalaryNotifications(prev, today()).nextState);
     };
@@ -1141,10 +1153,22 @@ export default function App() {
                 </button>
               )}
 
-              <button type="button" className="btn lo" onClick={handleLogout} title="Logout">
-                <Icon name="logout" />
-                <span>Logout</span>
-              </button>
+              {supabaseUser || authRecord ? (
+                <button type="button" className="btn lo" onClick={() => void handleLogout()} title="Logout">
+                  <Icon name="logout" />
+                  <span>Logout</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn p s"
+                  onClick={() => setAuthModalOpen(true)}
+                  title="Sign in for cloud sync"
+                >
+                  <Icon name="user" inline />
+                  <span>Sign In</span>
+                </button>
+              )}
             </div>
           </header>
 
@@ -2058,8 +2082,11 @@ export default function App() {
         />
       )}
 
-      {/* Auth Setup / Login Gate */}
-      {(!authReady || !supabaseUser || passwordRecoveryMode || !workspaceLoaded || !authenticated) && (
+      {/* Auth Setup / Login Modal */}
+      {(authModalOpen ||
+        passwordRecoveryMode ||
+        (Boolean(authRecord) && !authenticated) ||
+        (Boolean(supabaseUser) && (workspaceLoading || (Boolean(workspaceError) && !workspaceLoaded)))) && (
         <AuthOverlay
           authReady={authReady}
           supabaseUser={supabaseUser}
@@ -2070,8 +2097,17 @@ export default function App() {
           defaultOwnerName={state.settings.owner}
           logoUrl={state.settings.logoUrl}
           staff={state.staff}
+          onClose={
+            !passwordRecoveryMode && !(Boolean(authRecord) && !authenticated)
+              ? () => {
+                  setAuthModalOpen(false);
+                  setWorkspaceError('');
+                }
+              : undefined
+          }
           onPasswordRecoveryDone={() => {
             setPasswordRecoveryMode(false);
+            setAuthModalOpen(false);
             showToast('Password updated successfully');
           }}
           onRetryWorkspace={() => {

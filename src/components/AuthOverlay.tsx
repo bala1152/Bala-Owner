@@ -28,6 +28,7 @@ interface AuthOverlayProps {
   onPasswordRecoveryDone: () => void;
   onRetryWorkspace: () => void;
   onSupabaseSignOut: () => void;
+  onClose?: () => void;
   onSuccess: (userKey: string, ownerName?: string) => void;
   onFailLog: (text: string) => void;
   onWipeReset: () => void;
@@ -46,6 +47,7 @@ export const AuthOverlay: React.FC<AuthOverlayProps> = ({
   onPasswordRecoveryDone,
   onRetryWorkspace,
   onSupabaseSignOut,
+  onClose,
   onSuccess,
   onFailLog,
   onWipeReset,
@@ -284,6 +286,11 @@ export const AuthOverlay: React.FC<AuthOverlayProps> = ({
             Add <b>VITE_SUPABASE_URL</b>, <b>VITE_SUPABASE_ANON_KEY</b>, <b>SUPABASE_URL</b>, and{' '}
             <b>SUPABASE_ANON_KEY</b> in your environment settings to enable sign-in and cloud sync.
           </p>
+          {onClose && (
+            <button type="button" className="btn p" onClick={onClose}>
+              Back to Home Page
+            </button>
+          )}
         </div>
       </div>
     );
@@ -527,6 +534,13 @@ export const AuthOverlay: React.FC<AuthOverlayProps> = ({
               </div>
             </form>
           )}
+          {onClose && (
+            <div className="mt-4 border-t border-slate-100 pt-3">
+              <button type="button" className="linkbtn" onClick={onClose}>
+                Continue to Home Page
+              </button>
+            </div>
+          )}
         </div>
       </div>
     );
@@ -554,7 +568,12 @@ export const AuthOverlay: React.FC<AuthOverlayProps> = ({
           <button type="button" className="btn p" onClick={onRetryWorkspace}>
             Try Again
           </button>
-          <div className="mt-3">
+          <div className="mt-3 flex items-center justify-center gap-4">
+            {onClose && (
+              <button type="button" className="linkbtn" onClick={onClose}>
+                Continue to Home Page
+              </button>
+            )}
             <button type="button" className="linkbtn" onClick={onSupabaseSignOut}>
               Sign out ({supabaseUser.email || 'Account'})
             </button>
