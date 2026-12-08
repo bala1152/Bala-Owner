@@ -20,9 +20,12 @@ interface TotalBillsPageProps {
   customers: Customer[];
   supabaseUser: User | null;
   syncVersion: number;
+  hasPendingSync?: boolean;
   canCancel: boolean;
+  canEdit?: boolean;
   onNewBill: () => void;
   onViewBill: (inv: Invoice) => void;
+  onEditBill?: (inv: Invoice) => void;
   onPrintBill: (inv: Invoice) => void;
   onDownloadPdf: (inv: Invoice) => void;
   onReprintBill: (inv: Invoice) => void;
@@ -67,9 +70,12 @@ export const TotalBillsPage: React.FC<TotalBillsPageProps> = ({
   customers,
   supabaseUser,
   syncVersion,
+  hasPendingSync = false,
   canCancel,
+  canEdit = false,
   onNewBill,
   onViewBill,
+  onEditBill,
   onPrintBill,
   onDownloadPdf,
   onReprintBill,
@@ -193,11 +199,16 @@ export const TotalBillsPage: React.FC<TotalBillsPageProps> = ({
       setLoading(false);
       return;
     }
+    if (hasPendingSync) {
+      abortRef.current?.abort();
+      setLoading(false);
+      return;
+    }
     void fetchFromSupabase();
     return () => {
       abortRef.current?.abort();
     };
-  }, [supabaseUser, fetchFromSupabase, syncVersion, reloadTick]);
+  }, [supabaseUser, hasPendingSync, fetchFromSupabase, syncVersion, reloadTick]);
 
   // Live Supabase Realtime updates when signed in (debounced to avoid multi-row save bursts)
   const supabaseUserId = supabaseUser?.id ?? null;
@@ -249,10 +260,12 @@ export const TotalBillsPage: React.FC<TotalBillsPageProps> = ({
     [invoices, customers, searchInput, datePreset, dateFrom, dateTo, paymentMethod, statusFilter, page, pageSize],
   );
 
-  // Use Supabase server result when signed in and settled; show 0ms local projection while typing/offline
+  // Use Supabase server result when signed in and settled; show 0ms local projection while typing, syncing, or offline
   const isTypingQuery = searchInput !== debouncedQuery;
   const activeResult =
-    supabaseUser && remoteResult && !errorMsg && !isTypingQuery ? remoteResult : localResult;
+    supabaseUser && remoteResult && !errorMsg && !isTypingQuery && !hasPendingSync
+      ? remoteResult
+      : localResult;
   const { bills, total, totalPages, summary } = activeResult;
   const currentPage = Math.min(totalPages, Math.max(1, page));
   const startIndex = total === 0 ? 0 : (currentPage - 1) * pageSize + 1;
@@ -590,6 +603,16 @@ export const TotalBillsPage: React.FC<TotalBillsPageProps> = ({
                           >
                             <Icon name="show" inline /> View
                           </button>
+                          {canEdit && onEditBill && !isCancelled && (
+                            <button
+                              type="button"
+                              className="btn s"
+                              title="Edit Bill (Manager only)"
+                              onClick={() => onEditBill(inv)}
+                            >
+                              <Icon name="edit" inline /> Edit
+                            </button>
+                          )}
                           <button
                             type="button"
                             className="btn s"

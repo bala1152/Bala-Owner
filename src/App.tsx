@@ -236,12 +236,15 @@ export default function App() {
   const [notifDropdownOpen, setNotifDropdownOpen] = useState(false);
   const [regRealtimeTick, setRegRealtimeTick] = useState(0);
   const [passwordRecoveryMode, setPasswordRecoveryMode] = useState(false);
+  const [loginChannel, setLoginChannel] = useState<'manager' | 'admin_secret'>('manager');
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [workspaceLoading, setWorkspaceLoading] = useState(false);
   const [workspaceError, setWorkspaceError] = useState('');
   const [workspaceLoaded, setWorkspaceLoaded] = useState(false);
   const [saveTick, setSaveTick] = useState(0);
+  const [syncedTick, setSyncedTick] = useState(0);
   const [syncVersion, setSyncVersion] = useState(0);
+  const saveImmediateRef = useRef(false);
 
   const [authRecord, setAuthRecord] = useState(() => getAuth());
   const [authenticated, setAuthenticated] = useState<boolean>(() => {
@@ -272,6 +275,7 @@ export default function App() {
   const [statTab, setStatTab] = useState<ChartPeriod>('Daily');
 
   const [prefill, setPrefill] = useState<BillPrefill | null>(null);
+  const editReturnPageRef = useRef<'invoices' | 'totalbills' | 'payments'>('invoices');
   const [viewInvId, setViewInvId] = useState<string | null>(null);
   const [viewInvSnapshot, setViewInvSnapshot] = useState<Invoice | null>(null);
   const [printInvId, setPrintInvId] = useState<string | null>(null);
@@ -648,6 +652,7 @@ export default function App() {
       setSupabaseUser(session?.user ?? null);
       if (!session?.user) {
         loadedUidRef.current = null;
+        setLoginChannel('manager');
         setUserProfile(null);
         setProfileLoading(false);
         setProfileError('');
@@ -791,6 +796,9 @@ export default function App() {
   useEffect(() => {
     if (saveTick === 0 || !loadedUidRef.current || !supabase) return;
     const uid = loadedUidRef.current;
+    const targetTick = saveTick;
+    const delayMs = saveImmediateRef.current ? 0 : 700;
+    saveImmediateRef.current = false;
     const timer = window.setTimeout(() => {
       const snapshot = latestStateRef.current;
       saveQueueRef.current = saveQueueRef.current
@@ -812,13 +820,15 @@ export default function App() {
             const errBody = (await resp.json().catch(() => ({}))) as { error?: string };
             throw new Error(errBody.error || 'Unable to sync your changes.');
           }
+          setSyncedTick((prev) => Math.max(prev, targetTick));
           setSyncVersion((v) => v + 1);
         })
         .catch((err) => {
           console.error('Workspace sync failed:', err);
+          setSyncedTick((prev) => Math.max(prev, targetTick));
           showToast(err instanceof Error ? err.message : 'Unable to sync your changes.');
         });
-    }, 700);
+    }, delayMs);
     return () => window.clearTimeout(timer);
   }, [saveTick, showToast]);
 
@@ -1113,54 +1123,91 @@ export default function App() {
     const total = Math.max(0, subtotal - payload.discount + payload.charges);
     let savedId = '';
 
+    saveImmediateRef.current = true;
+    const fallbackEditInv = prefill?.edit || null;
+
     commitState((prev) => {
       let nextState = { ...prev };
+      const existingCustIdx =
+        payload.customer !== 'Walk-in Customer'
+          ? prev.customers.findIndex(
+              (c) => c.name.toLowerCase() === payload.customer.toLowerCase(),
+            )
+          : -1;
       const ensureCust =
-        payload.customer !== 'Walk-in Customer' &&
-        !prev.customers.some((c) => c.name.toLowerCase() === payload.customer.toLowerCase())
-          ? [...prev.customers, { name: payload.customer, phone: payload.phone, address: payload.address }]
-          : prev.customers;
+        payload.customer === 'Walk-in Customer'
+          ? prev.customers
+          : existingCustIdx === -1
+            ? [
+                ...prev.customers,
+                { name: payload.customer, phone: payload.phone, address: payload.address },
+              ]
+            : prev.customers.map((c, idx) =>
+                idx === existingCustIdx
+                  ? {
+                      ...c,
+                      phone: payload.phone.trim() || c.phone,
+                      address: payload.address.trim() || c.address,
+                    }
+                  : c,
+              );
 
       if (payload.editId) {
-        const existing = prev.invoices.find((x) => x.id === payload.editId);
+        const foundInState = prev.invoices.find((x) => x.id === payload.editId);
+        const existing =
+          foundInState ||
+          (fallbackEditInv && fallbackEditInv.id === payload.editId ? fallbackEditInv : null);
         if (!existing) return prev;
         savedId = existing.id;
+
         const later = Math.max(0, existing.paid - advOf(existing));
-        const adv = Math.min(payload.paid, total);
+        const adv = Math.min(Math.max(0, payload.paid), total);
         const totalPaid = Math.min(adv + later, total);
+        const nextBalance = Math.max(0, total - totalPaid);
+        const updatedInvoice: Invoice = {
+          ...existing,
+          date: payload.date,
+          delivery: payload.delivery || undefined,
+          customer: payload.customer,
+          phone: payload.phone,
+          address: payload.address || undefined,
+          items: payload.items,
+          subtotal,
+          discount: payload.discount,
+          charges: payload.charges,
+          total,
+          advance: adv,
+          paid: totalPaid,
+          balance: nextBalance,
+          method: payload.method,
+          edited: new Date().toISOString(),
+        };
 
-        const nextInvoices = prev.invoices.map((inv) =>
-          inv.id === payload.editId
-            ? {
-                ...inv,
-                date: payload.date,
-                delivery: payload.delivery,
-                customer: payload.customer,
-                phone: payload.phone,
-                address: payload.address,
-                items: payload.items,
-                subtotal,
-                discount: payload.discount,
-                charges: payload.charges,
-                total,
-                advance: adv,
-                paid: totalPaid,
-                balance: total - totalPaid,
-                method: payload.method,
-                edited: new Date().toISOString(),
-              }
-            : inv,
-        );
+        const nextInvoices = foundInState
+          ? prev.invoices.map((inv) => (inv.id === payload.editId ? updatedInvoice : inv))
+          : [...prev.invoices, updatedInvoice];
 
+        // Update linked payment records by ID (fixes stale object reference mismatch after .map)
         const mine = prev.payments.filter((x) => x.invoice === existing.id);
-        const ap = mine.find((x) => x.adv) || mine[0];
+        const advPayment = mine.find((x) => x.adv) || (mine.length === 1 ? mine[0] : undefined);
+        const advPaymentId = advPayment?.id ?? null;
+
         let nextPayments = prev.payments.map((x) =>
           x.invoice === existing.id ? { ...x, customer: payload.customer } : x,
         );
         if (adv > 0) {
-          if (ap) {
+          if (advPaymentId) {
             nextPayments = nextPayments.map((x) =>
-              x === ap ? { ...x, amount: adv, adv: true } : x,
+              x.id === advPaymentId
+                ? {
+                    ...x,
+                    date: payload.date,
+                    customer: payload.customer,
+                    amount: adv,
+                    method: payload.method,
+                    adv: true,
+                  }
+                : x,
             );
           } else {
             nextPayments.push({
@@ -1175,20 +1222,54 @@ export default function App() {
               by: who,
             });
           }
-        } else if (ap && (ap.adv || mine.length === 1)) {
-          nextPayments = nextPayments.filter((x) => x !== ap);
+        } else if (advPaymentId && (advPayment?.adv || mine.length === 1)) {
+          nextPayments = nextPayments.filter((x) => x.id !== advPaymentId);
         }
 
-        const nextJobs = prev.jobs.map((j) =>
-          j.invoice === existing.id ? { ...j, customer: payload.customer } : j,
-        );
-        return {
+        // Update linked job orders (customer, item title summary, due date)
+        const nextJobTitle =
+          payload.items.length > 0
+            ? payload.items[0].name +
+              (payload.items.length > 1 ? ` +${payload.items.length - 1}` : '')
+            : '';
+        const linkedJobIds = new Set<string>();
+        const nextJobs = prev.jobs.map((j) => {
+          if (j.invoice !== existing.id) return j;
+          linkedJobIds.add(j.id);
+          return {
+            ...j,
+            customer: payload.customer,
+            title: nextJobTitle || j.title,
+            due: payload.delivery || j.due,
+            upd: today(),
+          };
+        });
+
+        // Update linked design files customer name if tied to a linked job order
+        const nextDesigns =
+          linkedJobIds.size > 0
+            ? prev.designs.map((d) =>
+                linkedJobIds.has(d.job) ? { ...d, customer: payload.customer } : d,
+              )
+            : prev.designs;
+
+        nextState = {
           ...nextState,
           customers: ensureCust,
           invoices: nextInvoices,
           payments: nextPayments,
           jobs: nextJobs,
+          designs: nextDesigns,
         };
+
+        nextState = appendNotification(
+          nextState,
+          `${who} (Manager) edited bill ${existing.id} for ${payload.customer} · Total ${money(
+            total,
+          )} · Paid ${money(totalPaid)} · Balance ${money(nextBalance)}`,
+        );
+
+        return nextState;
       }
 
       const no = prev.settings.next;
@@ -1272,9 +1353,13 @@ export default function App() {
       return nextState;
     });
 
+    const returnTarget = payload.editId ? editReturnPageRef.current : 'invoices';
+    editReturnPageRef.current = 'invoices';
+    setViewInvSnapshot((snap) => (snap && snap.id === savedId ? null : snap));
+    setPrintInvSnapshot((snap) => (snap && snap.id === savedId ? null : snap));
     setPrefill(null);
-    setPage('invoices');
-    showToast(`${payload.editId ? 'Invoice updated' : 'Invoice saved'}: ${savedId}`);
+    go(returnTarget);
+    showToast(`${payload.editId ? 'Bill updated everywhere' : 'Invoice saved'}: ${savedId}`);
     if (payload.printAfter) {
       setTimeout(() => {
         setPrintInvSnapshot(null);
@@ -1523,6 +1608,7 @@ export default function App() {
           setAuthModalOpen(false);
           showToast('Password updated successfully');
         }}
+        onLoginChannelChange={(ch) => setLoginChannel(ch)}
         onRefreshProfile={() => {
           if (supabase) {
             void supabase.auth.getSession().then(({ data }) => {
@@ -2176,8 +2262,10 @@ export default function App() {
                 nextNo={state.settings.next}
                 onSave={handleSaveBill}
                 onCancelEdit={() => {
+                  const returnTarget = editReturnPageRef.current;
+                  editReturnPageRef.current = 'invoices';
                   setPrefill(null);
-                  go('invoices');
+                  go(returnTarget);
                 }}
                 onToast={(msg) => showToast(msg)}
               />
@@ -2189,11 +2277,30 @@ export default function App() {
                 customers={state.customers}
                 supabaseUser={supabaseUser}
                 syncVersion={syncVersion}
+                hasPendingSync={saveTick > syncedTick}
                 canCancel={canCancelBills}
-                onNewBill={() => go('newbill')}
+                canEdit={isManager}
+                onNewBill={() => {
+                  editReturnPageRef.current = 'invoices';
+                  go('newbill');
+                }}
                 onViewBill={(inv) => {
                   setViewInvSnapshot(inv);
                   setViewInvId(inv.id);
+                }}
+                onEditBill={(inv) => {
+                  if (!isManager) {
+                    showToast('Only Manager can edit bills');
+                    return;
+                  }
+                  if (inv.status === 'Cancelled') {
+                    showToast('Cancelled bills cannot be edited');
+                    return;
+                  }
+                  const target = state.invoices.find((x) => x.id === inv.id) || inv;
+                  editReturnPageRef.current = 'totalbills';
+                  setPrefill({ customer: target.customer, phone: target.phone, edit: target });
+                  go('newbill');
                 }}
                 onPrintBill={(inv) => {
                   setPrintInvSnapshot(inv);
@@ -2233,6 +2340,7 @@ export default function App() {
                 page={page}
                 state={state}
                 isAdmin={isAdmin}
+                canManageAdminSecret={isManager && loginChannel === 'manager'}
                 onGo={go}
                 onOpenModal={(m) => {
                   if (m.type === 'customer' && m.idx != null && !canEditCustomers) {
@@ -2247,7 +2355,10 @@ export default function App() {
                     showToast('Edit access needs Manager approval');
                     return;
                   }
-                  if ((m.type === 'staff' || m.type === 'changePin') && !isAdmin) {
+                  if (
+                    (m.type === 'staff' || m.type === 'changePin' || m.type === 'editPayment') &&
+                    !isAdmin
+                  ) {
                     showToast('Manager only');
                     return;
                   }
@@ -2256,9 +2367,10 @@ export default function App() {
                 onViewInv={(id) => setViewInvId(id)}
                 onPrintInv={(id) => setPrintInvId(id)}
                 onEditInv={(id) => {
-                  if (!isAdmin) return showToast('Admin only');
+                  if (!isAdmin) return showToast('Manager only');
                   const inv = state.invoices.find((x) => x.id === id);
                   if (!inv) return;
+                  editReturnPageRef.current = page === 'payments' ? 'payments' : 'invoices';
                   setPrefill({ customer: inv.customer, phone: inv.phone, edit: inv });
                   go('newbill');
                 }}
@@ -2697,6 +2809,79 @@ export default function App() {
             showToast('Job order created');
           }}
           onRecordPayment={handleRecordPayment}
+          onUpdatePayment={(paymentId, updates) => {
+            if (!isAdmin) {
+              showToast('Only Manager can edit payments');
+              return;
+            }
+            let affectedInvoiceId = '';
+            saveImmediateRef.current = true;
+            commitState((prev) => {
+              const targetPay = prev.payments.find((p) => p.id === paymentId);
+              if (!targetPay) return prev;
+              affectedInvoiceId = targetPay.invoice;
+
+              const linkedInv = prev.invoices.find((i) => i.id === targetPay.invoice);
+              const otherPaid = prev.payments
+                .filter((p) => p.invoice === targetPay.invoice && p.id !== paymentId)
+                .reduce((acc, p) => acc + (Number(p.amount) || 0), 0);
+              const safeAmount = linkedInv
+                ? Math.min(Math.max(0, updates.amount), Math.max(0, linkedInv.total - otherPaid))
+                : Math.max(0, updates.amount);
+
+              const nextPayments = prev.payments.map((p) =>
+                p.id === paymentId
+                  ? {
+                      ...p,
+                      date: updates.date,
+                      amount: safeAmount,
+                      method: updates.method,
+                      by: updates.by || p.by,
+                    }
+                  : p,
+              );
+
+              const nextInvoices = prev.invoices.map((inv) => {
+                if (inv.id !== targetPay.invoice) return inv;
+                const invPays = nextPayments.filter((p) => p.invoice === inv.id);
+                const newPaid = Math.min(
+                  invPays.reduce((acc, p) => acc + (Number(p.amount) || 0), 0),
+                  inv.total,
+                );
+                const advPay = invPays.find((p) => p.adv);
+                return {
+                  ...inv,
+                  advance: targetPay.adv
+                    ? safeAmount
+                    : advPay
+                      ? advPay.amount
+                      : inv.advance,
+                  paid: newPaid,
+                  balance: Math.max(0, inv.total - newPaid),
+                  method: targetPay.adv ? updates.method : inv.method,
+                  edited: new Date().toISOString(),
+                };
+              });
+
+              return appendNotification(
+                {
+                  ...prev,
+                  payments: nextPayments,
+                  invoices: nextInvoices,
+                },
+                `${who} (Manager) edited payment ${paymentId} (${targetPay.invoice}) · ${money(
+                  safeAmount,
+                )} (${updates.method})`,
+              );
+            });
+
+            if (affectedInvoiceId) {
+              setViewInvSnapshot((snap) => (snap && snap.id === affectedInvoiceId ? null : snap));
+              setPrintInvSnapshot((snap) => (snap && snap.id === affectedInvoiceId ? null : snap));
+            }
+            setActionModal(null);
+            showToast(`Payment ${paymentId} updated everywhere`);
+          }}
           onPayClick={(invoiceId) => {
             setActionModal(null);
             setUpiPayInvId(invoiceId);

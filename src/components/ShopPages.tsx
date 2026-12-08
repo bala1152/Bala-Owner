@@ -19,6 +19,7 @@ import {
 import { dayOrdinal, isSalaryDueOnDate, parseYmd } from '../utils/salary.ts';
 import { ASSET_IMAGES } from '../utils/storage.ts';
 import { DEFAULT_UPI_CONFIG } from '../utils/upi.ts';
+import { AdminSecretCard } from './AdminSecretCard.tsx';
 import { Icon } from './Icon.tsx';
 
 export type ModalRequest =
@@ -26,6 +27,7 @@ export type ModalRequest =
   | { type: 'quote' }
   | { type: 'job' }
   | { type: 'payment'; invoiceId?: string }
+  | { type: 'editPayment'; paymentId: string }
   | { type: 'expense' }
   | { type: 'product'; idx?: number }
   | { type: 'design'; id?: number }
@@ -38,6 +40,7 @@ export type ModalRequest =
 interface PagesProps {
   state: AppState;
   isAdmin: boolean;
+  canManageAdminSecret?: boolean;
   onGo: (page: string) => void;
   onOpenModal: (m: ModalRequest) => void;
   onViewInv: (id: string) => void;
@@ -77,6 +80,7 @@ export const SecondaryPages: React.FC<PagesProps & { page: string }> = ({
   page,
   state,
   isAdmin,
+  canManageAdminSecret = true,
   onGo,
   onOpenModal,
   onViewInv,
@@ -516,7 +520,9 @@ export const SecondaryPages: React.FC<PagesProps & { page: string }> = ({
   }
 
   if (page === 'payments') {
-    const due = state.invoices.filter((i) => i.balance > 0).sort((a, b) => b.no - a.no);
+    const due = state.invoices
+      .filter((i) => i.balance > 0 && i.status !== 'Cancelled')
+      .sort((a, b) => b.no - a.no);
     const m = today().slice(0, 7);
     const recentPay = [...state.payments].reverse().slice(0, 40);
 
@@ -603,6 +609,16 @@ export const SecondaryPages: React.FC<PagesProps & { page: string }> = ({
                           {isAdmin && (
                             <button
                               type="button"
+                              className="btn s"
+                              title="Edit Bill (Manager only)"
+                              onClick={() => onEditInv(i.id)}
+                            >
+                              <Icon name="edit" inline /> Edit
+                            </button>
+                          )}
+                          {isAdmin && (
+                            <button
+                              type="button"
                               className="btn s d"
                               aria-label={`Delete ${i.id}`}
                               onClick={() => onDeleteInv(i.id)}
@@ -651,14 +667,24 @@ export const SecondaryPages: React.FC<PagesProps & { page: string }> = ({
                       <td>{p.by === '@admin' ? state.settings.owner : p.by || '-'}</td>
                       <td>
                         {isAdmin && (
-                          <button
-                            type="button"
-                            className="btn s d"
-                            aria-label={`Delete ${p.id}`}
-                            onClick={() => onDeletePayment(p.id)}
-                          >
-                            <Icon name="trash" inline className="o" />
-                          </button>
+                          <div className="flex gap-1">
+                            <button
+                              type="button"
+                              className="btn s"
+                              title="Edit Payment (Manager only)"
+                              onClick={() => onOpenModal({ type: 'editPayment', paymentId: p.id })}
+                            >
+                              <Icon name="edit" inline /> Edit
+                            </button>
+                            <button
+                              type="button"
+                              className="btn s d"
+                              aria-label={`Delete ${p.id}`}
+                              onClick={() => onDeletePayment(p.id)}
+                            >
+                              <Icon name="trash" inline className="o" />
+                            </button>
+                          </div>
                         )}
                       </td>
                     </tr>
@@ -1846,6 +1872,9 @@ export const SecondaryPages: React.FC<PagesProps & { page: string }> = ({
             </button>
           </div>
         </div>
+        {isAdmin && (
+          <AdminSecretCard canManage={canManageAdminSecret} onToast={onToast} />
+        )}
         <p className="mut mt-2 text-xs">
           Data is stored in this browser on this device. Export a backup regularly.
         </p>

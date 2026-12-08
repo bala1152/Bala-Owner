@@ -36,6 +36,10 @@ interface ActionModalsProps {
   onSaveQuote: (q: Omit<Quotation, 'id' | 'date' | 'status'>) => void;
   onSaveJob: (j: Omit<JobOrder, 'id' | 'status' | 'created' | 'upd'>) => void;
   onRecordPayment: (invoiceId: string, amount: number, method: string, extraDiscount: number) => void;
+  onUpdatePayment?: (
+    paymentId: string,
+    updates: { date: string; amount: number; method: string; by?: string },
+  ) => void;
   onPayClick: (invoiceId: string, upiUri: string) => void;
   onSaveExpense: (e: Omit<Expense, 'id'>) => void;
   onSaveProduct: (p: Product, idx?: number) => void;
@@ -56,6 +60,7 @@ export const ActionModals: React.FC<ActionModalsProps> = ({
   onSaveQuote,
   onSaveJob,
   onRecordPayment,
+  onUpdatePayment,
   onPayClick,
   onSaveExpense,
   onSaveProduct,
@@ -88,10 +93,22 @@ export const ActionModals: React.FC<ActionModalsProps> = ({
   const [jPrio, setJPrio] = useState('Normal');
   const [jNotes, setJNotes] = useState('');
 
+  const existingPay =
+    modal.type === 'editPayment'
+      ? state.payments.find((p) => p.id === modal.paymentId)
+      : undefined;
+
   const [payInvId, setPayInvId] = useState(initialDueInv?.id || '');
   const [payDisc, setPayDisc] = useState('0');
   const [payAmt, setPayAmt] = useState(String(initialDueInv?.balance || 0));
   const [payMethod, setPayMethod] = useState('UPI / GPay');
+
+  const [editPayDate, setEditPayDate] = useState(existingPay?.date || today());
+  const [editPayAmt, setEditPayAmt] = useState(
+    existingPay != null ? String(existingPay.amount) : '',
+  );
+  const [editPayMethod, setEditPayMethod] = useState(existingPay?.method || 'UPI / GPay');
+  const [editPayBy, setEditPayBy] = useState(existingPay?.by || '');
 
   const [expDate, setExpDate] = useState(today());
   const [expCat, setExpCat] = useState('Shop Rent');
@@ -156,6 +173,7 @@ export const ActionModals: React.FC<ActionModalsProps> = ({
     quote: 'New Quotation',
     job: 'New Job Order',
     payment: 'Receive Payment',
+    editPayment: 'Edit Payment Receipt',
     expense: 'Add Expense',
     product: modal.type === 'product' && modal.idx != null ? 'Edit Product' : 'Add Product / Service',
     design: modal.type === 'design' && modal.id != null ? 'Edit / Replace Design File' : 'Add Design File',
@@ -336,7 +354,7 @@ export const ActionModals: React.FC<ActionModalsProps> = ({
                     </select>
                   </div>
 
-                  {selectedDueInv && (
+                  {isAdmin && selectedDueInv && (
                     <div
                       className="f full"
                       style={{
@@ -421,10 +439,9 @@ export const ActionModals: React.FC<ActionModalsProps> = ({
                     className="btn p"
                     onClick={() => {
                       if (!selectedDueInv) return;
-                      const d = Math.min(
-                        Math.max(0, Number(payDisc) || 0),
-                        selectedDueInv.balance,
-                      );
+                      const d = isAdmin
+                        ? Math.min(Math.max(0, Number(payDisc) || 0), selectedDueInv.balance)
+                        : 0;
                       const a = Math.min(
                         Math.max(0, Number(payAmt) || 0),
                         selectedDueInv.balance - d,
@@ -441,6 +458,114 @@ export const ActionModals: React.FC<ActionModalsProps> = ({
             )}
           </>
         )}
+
+        {modal.type === 'editPayment' && (() => {
+          if (!isAdmin || !existingPay) {
+            return <div className="empty">Manager access required to edit payments.</div>;
+          }
+          const linkedInv = state.invoices.find((i) => i.id === existingPay.invoice);
+          const otherPaid = state.payments
+            .filter((p) => p.invoice === existingPay.invoice && p.id !== existingPay.id)
+            .reduce((acc, p) => acc + (Number(p.amount) || 0), 0);
+          const maxAllowed = linkedInv ? Math.max(0, linkedInv.total - otherPaid) : undefined;
+          const parsedAmt = Math.max(0, Number(editPayAmt) || 0);
+          const projectedPaid = linkedInv
+            ? Math.min(otherPaid + parsedAmt, linkedInv.total)
+            : otherPaid + parsedAmt;
+          const projectedBal = linkedInv ? Math.max(0, linkedInv.total - projectedPaid) : 0;
+
+          return (
+            <>
+              <div className="mb-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
+                <div>
+                  <b>Receipt:</b> {existingPay.id} · <b>Invoice:</b> {existingPay.invoice}
+                  {existingPay.adv ? ' (Advance)' : ''}
+                </div>
+                <div className="mt-0.5">
+                  <b>Customer:</b> {existingPay.customer}
+                  {linkedInv ? ` · Bill Total: ${money(linkedInv.total)}` : ''}
+                </div>
+              </div>
+              <div className="fg">
+                <div className="f">
+                  <label htmlFor="ep_date">Payment Date *</label>
+                  <input
+                    id="ep_date"
+                    type="date"
+                    value={editPayDate}
+                    onChange={(e) => setEditPayDate(e.target.value)}
+                  />
+                </div>
+                <div className="f">
+                  <label htmlFor="ep_amt">
+                    Amount (₹) *{maxAllowed != null ? ` (max ${money(maxAllowed)})` : ''}
+                  </label>
+                  <input
+                    id="ep_amt"
+                    type="number"
+                    min={0}
+                    max={maxAllowed}
+                    value={editPayAmt}
+                    onChange={(e) => setEditPayAmt(e.target.value)}
+                  />
+                </div>
+                <div className="f">
+                  <label htmlFor="ep_method">Payment Method</label>
+                  <select
+                    id="ep_method"
+                    value={editPayMethod}
+                    onChange={(e) => setEditPayMethod(e.target.value)}
+                  >
+                    {['UPI / GPay', 'Cash', 'Bank Transfer', 'Card', 'Other'].map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="f">
+                  <label htmlFor="ep_by">Received By</label>
+                  <input
+                    id="ep_by"
+                    value={editPayBy === '@admin' ? state.settings.owner : editPayBy}
+                    onChange={(e) => setEditPayBy(e.target.value)}
+                    placeholder="Receiver name"
+                  />
+                </div>
+              </div>
+              {linkedInv && (
+                <small className="mut block mt-2">
+                  Updated invoice paid: <b>{money(projectedPaid)}</b> · Remaining balance:{' '}
+                  <b>{money(projectedBal)}</b>
+                </small>
+              )}
+              <div className="acts">
+                <button
+                  type="button"
+                  className="btn p"
+                  onClick={() => {
+                    if (!editPayDate) return onToast('Payment date is required');
+                    if (parsedAmt <= 0) return onToast('Amount must be greater than ₹0');
+                    if (maxAllowed != null && parsedAmt > maxAllowed) {
+                      return onToast(`Amount cannot exceed ${money(maxAllowed)} for this bill`);
+                    }
+                    onUpdatePayment?.(existingPay.id, {
+                      date: editPayDate,
+                      amount: parsedAmt,
+                      method: editPayMethod,
+                      by: editPayBy.trim() || existingPay.by,
+                    });
+                  }}
+                >
+                  Save Payment Changes
+                </button>
+                <button type="button" className="btn" onClick={onClose}>
+                  Cancel
+                </button>
+              </div>
+            </>
+          );
+        })()}
 
         {modal.type === 'expense' && (
           <>

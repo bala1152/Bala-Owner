@@ -10,6 +10,13 @@ import {
   handleCloudinarySign,
 } from './api/_cloudinary.ts';
 import {
+  extractClientIp,
+  getAdminSecretStatus,
+  loginWithAdminSecretCode,
+  revokeAdminSecretCode,
+  setAdminSecretCode,
+} from './src/lib/admin-secret-auth.ts';
+import {
   ensureInitialManagerProvisioned,
   getManagerProvisionStatus,
   getOrSyncUserProfile,
@@ -133,6 +140,101 @@ async function startServer() {
       }
       console.error('POST /api/auth/register failed:', error);
       res.status(500).json({ error: 'Unable to complete registration. Please try again.' });
+    }
+  });
+
+  // Admin Login using Manager-created secret number only (rate-limited, scrypt-verified)
+  app.post('/api/auth/admin-secret-login', async (req, res) => {
+    if (!getSupabaseServerStatus().configured) {
+      res.status(503).json({ error: 'Authentication service is not configured.' });
+      return;
+    }
+    try {
+      const body =
+        req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const secretNumber = typeof body.secretNumber === 'string' ? body.secretNumber : '';
+      const clientIp = extractClientIp(req.headers, req.ip || req.socket?.remoteAddress);
+      const session = await loginWithAdminSecretCode(secretNumber, clientIp);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: true,
+        accessToken: session.accessToken,
+        refreshToken: session.refreshToken,
+      });
+    } catch (error) {
+      if (error instanceof HttpError) {
+        res.status(error.status).json({ error: error.message, code: error.code });
+        return;
+      }
+      if (error instanceof SupabaseUpstreamError || isTimeoutOrUpstreamError(error)) {
+        res.status(504).json({
+          error: 'Authentication service timed out. Please try again in a moment.',
+          code: 'SUPABASE_TIMEOUT',
+        });
+        return;
+      }
+      console.error(
+        'POST /api/auth/admin-secret-login failed:',
+        error instanceof Error ? error.message : 'unknown',
+      );
+      res.status(500).json({ error: 'Unable to complete Admin login. Please try again.' });
+    }
+  });
+
+  // Manager-only Admin Secret Number status / create / revoke
+  app.get('/api/admin/secret-code', requireManager, async (_req, res) => {
+    try {
+      const status = await getAdminSecretStatus();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(status);
+    } catch (error) {
+      if (error instanceof HttpError) {
+        res.status(error.status).json({ error: error.message, code: error.code });
+        return;
+      }
+      if (error instanceof SupabaseUpstreamError || isTimeoutOrUpstreamError(error)) {
+        res.status(504).json({ error: 'Supabase timed out. Please retry.' });
+        return;
+      }
+      res.status(500).json({ error: 'Unable to load Admin secret number status.' });
+    }
+  });
+
+  app.post('/api/admin/secret-code', requireManager, async (req: AuthRequest, res) => {
+    try {
+      const body =
+        req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const secretNumber = typeof body.secretNumber === 'string' ? body.secretNumber : '';
+      const status = await setAdminSecretCode(
+        secretNumber,
+        req.profile?.fullName || req.user?.email || 'Manager',
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, ...status });
+    } catch (error) {
+      if (error instanceof HttpError) {
+        res.status(error.status).json({ error: error.message, code: error.code });
+        return;
+      }
+      if (error instanceof SupabaseUpstreamError || isTimeoutOrUpstreamError(error)) {
+        res.status(504).json({ error: 'Supabase timed out. Please retry.' });
+        return;
+      }
+      res.status(500).json({ error: 'Unable to save Admin secret number.' });
+    }
+  });
+
+  app.delete('/api/admin/secret-code', requireManager, async (_req, res) => {
+    try {
+      const status = await revokeAdminSecretCode();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, ...status });
+    } catch (error) {
+      if (error instanceof HttpError) {
+        res.status(error.status).json({ error: error.message, code: error.code });
+        return;
+      }
+      res.status(500).json({ error: 'Unable to remove Admin secret number.' });
     }
   });
 

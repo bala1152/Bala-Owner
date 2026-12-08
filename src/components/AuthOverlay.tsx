@@ -17,7 +17,7 @@ import {
 } from '../utils/storage.ts';
 import { Icon } from './Icon.tsx';
 
-type AuthViewMode = 'signin' | 'register' | 'forgot';
+type AuthViewMode = 'signin' | 'admin_secret' | 'register' | 'forgot';
 
 const REMEMBER_KEY = 'sakthi_remember_me';
 const SESSION_ALIVE_KEY = 'sakthi_tab_session_alive';
@@ -64,6 +64,7 @@ interface AuthOverlayProps {
   onRefreshProfile: () => void;
   onRetryWorkspace: () => void;
   onSupabaseSignOut: () => void;
+  onLoginChannelChange?: (channel: 'manager' | 'admin_secret') => void;
   onClose?: () => void;
   onSuccess: (userKey: string, ownerName?: string) => void;
   onFailLog: (text: string) => void;
@@ -87,6 +88,7 @@ export const AuthOverlay: React.FC<AuthOverlayProps> = ({
   onRefreshProfile,
   onRetryWorkspace,
   onSupabaseSignOut,
+  onLoginChannelChange,
   onClose,
   onSuccess,
   onFailLog,
@@ -105,6 +107,8 @@ export const AuthOverlay: React.FC<AuthOverlayProps> = ({
   const [rememberMe, setRememberMe] = useState<boolean>(() => getRememberPreference());
   const [showPassword, setShowPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
+  const [adminSecret, setAdminSecret] = useState('');
+  const [showAdminSecret, setShowAdminSecret] = useState(false);
 
   const [newPassword, setNewPassword] = useState('');
   const [confirmNewPassword, setConfirmNewPassword] = useState('');
@@ -139,6 +143,7 @@ export const AuthOverlay: React.FC<AuthOverlayProps> = ({
     setInfoMsg('');
     setShowPassword(false);
     setShowConfirmPassword(false);
+    setShowAdminSecret(false);
   };
 
   const handleSignIn = async (e: React.FormEvent) => {
@@ -171,11 +176,66 @@ export const AuthOverlay: React.FC<AuthOverlayProps> = ({
         ),
       ]);
       if (result.error) throw result.error;
+      onLoginChannelChange?.('manager');
     } catch (error) {
       setErr(
         error instanceof Error ? error.message : 'Login failed. Please check your credentials.',
       );
     } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleAdminSecretLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!supabase || authBusy) return;
+    const clean = adminSecret.replace(/\D/g, '');
+    if (clean.length < 4 || clean.length > 12) {
+      setErr('Enter the 4 to 12 digit Admin secret number.');
+      return;
+    }
+
+    setErr('');
+    setInfoMsg('');
+    setAuthBusy(true);
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 15_000);
+    try {
+      setRememberPreference(rememberMe);
+      const resp = await fetch('/api/auth/admin-secret-login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ secretNumber: clean }),
+        signal: controller.signal,
+      });
+      const payload = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        accessToken?: string;
+        refreshToken?: string;
+        error?: string;
+      };
+      if (!resp.ok || !payload.ok || !payload.accessToken || !payload.refreshToken) {
+        throw new Error(payload.error || 'Invalid secret number. Please try again.');
+      }
+
+      onLoginChannelChange?.('admin_secret');
+      const { error: sessErr } = await supabase.auth.setSession({
+        access_token: payload.accessToken,
+        refresh_token: payload.refreshToken,
+      });
+      if (sessErr) {
+        onLoginChannelChange?.('manager');
+        throw sessErr;
+      }
+      setAdminSecret('');
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') {
+        setErr('Login timed out. Please try again in a moment.');
+      } else {
+        setErr(error instanceof Error ? error.message : 'Admin login failed.');
+      }
+    } finally {
+      window.clearTimeout(timer);
       setAuthBusy(false);
     }
   };
@@ -436,30 +496,36 @@ export const AuthOverlay: React.FC<AuthOverlayProps> = ({
           <img src={shopLogo} alt="Sakthi Digital Flex" />
           <h2>Sakthi Digital Flex</h2>
           <p>
-            {authMode === 'register'
-              ? 'Register your employee account for Manager approval.'
-              : authMode === 'forgot'
-                ? 'Enter your email address to receive a password reset link.'
-                : 'Sign in with your approved Manager or Executive account.'}
+            {authMode === 'admin_secret'
+              ? 'Enter the secret number created by the Manager to access Admin.'
+              : authMode === 'register'
+                ? 'Register your employee account for Manager approval.'
+                : authMode === 'forgot'
+                  ? 'Enter your email address to receive a password reset link.'
+                  : 'Sign in with your approved Manager or Executive account.'}
           </p>
 
           {authMode !== 'forgot' && (
-            <div className="tabs mb-4 justify-center">
+            <div className="tabs mb-4 justify-center" role="tablist" aria-label="Login type">
               <button
                 type="button"
-                data-testid="tab-login"
-                className={authMode === 'signin' ? 'on' : ''}
+                role="tab"
+                aria-selected={authMode === 'signin' || authMode === 'register'}
+                data-testid="tab-manager-login"
+                className={authMode === 'signin' || authMode === 'register' ? 'on' : ''}
                 onClick={() => switchMode('signin')}
               >
-                Login
+                Manager Login
               </button>
               <button
                 type="button"
-                data-testid="tab-register"
-                className={authMode === 'register' ? 'on' : ''}
-                onClick={() => switchMode('register')}
+                role="tab"
+                aria-selected={authMode === 'admin_secret'}
+                data-testid="tab-admin-login"
+                className={authMode === 'admin_secret' ? 'on' : ''}
+                onClick={() => switchMode('admin_secret')}
               >
-                Register
+                Admin Login
               </button>
             </div>
           )}
@@ -537,7 +603,70 @@ export const AuthOverlay: React.FC<AuthOverlayProps> = ({
               </div>
 
               <button type="submit" className="btn p" disabled={authBusy}>
-                {authBusy ? 'Logging in...' : 'Login'}
+                {authBusy ? 'Logging in...' : 'Manager Login'}
+              </button>
+
+              <div className="mt-3 text-xs text-slate-500">
+                New employee?{' '}
+                <button
+                  type="button"
+                  data-testid="tab-register"
+                  className="linkbtn"
+                  onClick={() => switchMode('register')}
+                >
+                  Register for approval
+                </button>
+              </div>
+            </form>
+          )}
+
+          {authMode === 'admin_secret' && (
+            <form
+              onSubmit={(e) => void handleAdminSecretLogin(e)}
+              data-testid="admin-secret-login-form"
+            >
+              <div className="f">
+                <label htmlFor="admin_secret_code">Secret Number</label>
+                <div className="relative">
+                  <input
+                    id="admin_secret_code"
+                    type={showAdminSecret ? 'text' : 'password'}
+                    inputMode="numeric"
+                    pattern="[0-9]*"
+                    maxLength={12}
+                    autoComplete="one-time-code"
+                    className="nm pr-10 text-center tracking-widest text-base font-semibold"
+                    placeholder="Enter secret number"
+                    value={adminSecret}
+                    onChange={(e) =>
+                      setAdminSecret(e.target.value.replace(/\D/g, '').slice(0, 12))
+                    }
+                    required
+                  />
+                  <button
+                    type="button"
+                    aria-label={showAdminSecret ? 'Hide secret number' : 'Show secret number'}
+                    onClick={() => setShowAdminSecret((v) => !v)}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 border-0 bg-transparent p-1 text-slate-500 hover:text-slate-800 cursor-pointer"
+                  >
+                    <Icon name={showAdminSecret ? 'hidden' : 'show'} inline />
+                  </button>
+                </div>
+                <p className="mt-1.5 text-left text-[11px] text-slate-500">
+                  Use the 4–12 digit secret number created by your Manager in Settings.
+                </p>
+              </div>
+
+              <div className="aerr" role="alert">
+                {err}
+              </div>
+
+              <button
+                type="submit"
+                className="btn p"
+                disabled={authBusy || adminSecret.length < 4}
+              >
+                {authBusy ? 'Verifying...' : 'Admin Login'}
               </button>
             </form>
           )}
