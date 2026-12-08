@@ -1,17 +1,20 @@
 import type { Session, User } from '@supabase/supabase-js';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ActionModals } from './components/ActionModals.tsx';
-import { AuthOverlay } from './components/AuthOverlay.tsx';
+import { AuthOverlay, shouldClearUnrememberedSession } from './components/AuthOverlay.tsx';
 import { BillViewModal } from './components/BillViewModal.tsx';
 import { ConfirmModal } from './components/ConfirmModal.tsx';
 import { type ChartPeriod, OrderStatusCard, SalesOverviewCard } from './components/DashboardCharts.tsx';
 import { Icon, type IconName } from './components/Icon.tsx';
 import { type BillPrefill, NewBillPage } from './components/NewBillPage.tsx';
+import { NotificationDropdown } from './components/NotificationDropdown.tsx';
 import { PrintPreviewModal } from './components/PrintPreviewModal.tsx';
+import { RegistrationRequestsPage } from './components/RegistrationRequestsPage.tsx';
 import { type ModalRequest, SecondaryPages } from './components/ShopPages.tsx';
 import { TotalBillsPage } from './components/TotalBillsPage.tsx';
 import { UpiPayModal } from './components/UpiPayModal.tsx';
-import { supabase } from './lib/supabase.ts';
+import { isSupabaseConfigured, supabase } from './lib/supabase.ts';
+import type { AppNotification, UserProfile } from './types/auth.ts';
 import type {
   AppSettings,
   AppState,
@@ -43,6 +46,7 @@ import {
   today,
 } from './utils/billing.ts';
 import { deleteCloudinaryImage, getOptimizedCloudinaryUrl } from './utils/cloudinary.ts';
+import { evaluateAccessGate, isApprovedManagerProfile } from './utils/rbac.ts';
 import { syncStaffSalaryNotifications } from './utils/salary.ts';
 import {
   ASSET_IMAGES,
@@ -116,12 +120,13 @@ const NAV: NavGroup[] = [
       { id: 'dues', label: 'Outstanding Report' },
     ],
   },
+  { id: 'registrations', label: 'Registration Requests', icon: 'shield' },
   { id: 'staff', label: 'Staff Management', icon: 'staff' },
   { id: 'trash', label: 'Recycle Bin', icon: 'trash' },
   { id: 'settings', label: 'Settings', icon: 'set' },
 ];
 
-const ADMIN_PAGES = ['staff', 'settings', 'trash'];
+const ADMIN_PAGES = ['registrations', 'staff', 'settings', 'trash'];
 
 const PAGE_TO_PATH: Record<string, string> = {
   dashboard: '/',
@@ -139,6 +144,7 @@ const PAGE_TO_PATH: Record<string, string> = {
   expenses: '/expenses',
   reports: '/reports',
   dues: '/dues',
+  registrations: '/registrations',
   staff: '/staff',
   trash: '/trash',
   settings: '/settings',
@@ -173,6 +179,14 @@ export default function App() {
 
   const [authReady, setAuthReady] = useState(!supabase);
   const [supabaseUser, setSupabaseUser] = useState<User | null>(null);
+  const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
+  const [profileLoading, setProfileLoading] = useState(false);
+  const [profileError, setProfileError] = useState('');
+  const [appNotifications, setAppNotifications] = useState<AppNotification[]>([]);
+  const [unreadNotifCount, setUnreadNotifCount] = useState(0);
+  const [pendingRequestsCount, setPendingRequestsCount] = useState(0);
+  const [notifDropdownOpen, setNotifDropdownOpen] = useState(false);
+  const [regRealtimeTick, setRegRealtimeTick] = useState(0);
   const [passwordRecoveryMode, setPasswordRecoveryMode] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [workspaceLoading, setWorkspaceLoading] = useState(false);
@@ -326,6 +340,117 @@ export default function App() {
     }
   }, []);
 
+  const loadUserProfileAndGate = useCallback(
+    async (session: Session, opts?: { loadWorkspaceIfAllowed?: boolean }) => {
+      setProfileLoading(true);
+      setProfileError('');
+      try {
+        const resp = await fetch('/api/auth/me', {
+          cache: 'no-store',
+          headers: {
+            Authorization: `Bearer ${session.access_token}`,
+          },
+        });
+        const payload = (await resp.json().catch(() => ({}))) as {
+          profile?: UserProfile;
+          accessAllowed?: boolean;
+          unreadNotifications?: number;
+          pendingRequestsCount?: number;
+          notifications?: AppNotification[];
+          error?: string;
+        };
+        if (!resp.ok || !payload.profile) {
+          throw new Error(payload.error || 'Unable to verify your account status.');
+        }
+
+        setUserProfile(payload.profile);
+        setAppNotifications(Array.isArray(payload.notifications) ? payload.notifications : []);
+        setUnreadNotifCount(Number(payload.unreadNotifications) || 0);
+        setPendingRequestsCount(Number(payload.pendingRequestsCount) || 0);
+
+        if (payload.profile.role !== 'Manager') {
+          setPage((cur) => (ADMIN_PAGES.includes(cur) ? 'dashboard' : cur));
+        }
+
+        if (
+          payload.accessAllowed &&
+          opts?.loadWorkspaceIfAllowed !== false &&
+          loadedUidRef.current !== session.user.id
+        ) {
+          await loadCloudWorkspace(session);
+        } else if (!payload.accessAllowed) {
+          loadedUidRef.current = null;
+          setWorkspaceLoaded(false);
+        }
+      } catch (error) {
+        setProfileError(
+          error instanceof Error ? error.message : 'Unable to verify your account status.',
+        );
+      } finally {
+        setProfileLoading(false);
+      }
+    },
+    [loadCloudWorkspace],
+  );
+
+  const refreshNotifications = useCallback(async () => {
+    if (!supabase) return;
+    const { data } = await supabase.auth.getSession();
+    const token = data.session?.access_token;
+    if (!token) return;
+    try {
+      const resp = await fetch('/api/notifications', {
+        cache: 'no-store',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!resp.ok) return;
+      const payload = (await resp.json().catch(() => ({}))) as {
+        notifications?: AppNotification[];
+        unreadCount?: number;
+      };
+      if (Array.isArray(payload.notifications)) {
+        setAppNotifications(payload.notifications);
+        setUnreadNotifCount(Number(payload.unreadCount) || 0);
+      }
+    } catch {
+      // ignore transient network errors
+    }
+  }, []);
+
+  const handleMarkNotificationRead = useCallback(async (id: string) => {
+    setAppNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, isRead: true } : n)));
+    setUnreadNotifCount((c) => Math.max(0, c - 1));
+    if (!supabase) return;
+    const { data } = await supabase.auth.getSession();
+    const token = data.session?.access_token;
+    if (!token) return;
+    await fetch('/api/notifications', {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ id }),
+    }).catch(() => undefined);
+  }, []);
+
+  const handleMarkAllNotificationsRead = useCallback(async () => {
+    setAppNotifications((prev) => prev.map((n) => ({ ...n, isRead: true })));
+    setUnreadNotifCount(0);
+    if (!supabase) return;
+    const { data } = await supabase.auth.getSession();
+    const token = data.session?.access_token;
+    if (!token) return;
+    await fetch('/api/notifications', {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ markAll: true }),
+    }).catch(() => undefined);
+  }, []);
+
   useEffect(() => {
     if (!supabase) {
       setAuthReady(true);
@@ -333,6 +458,7 @@ export default function App() {
     }
 
     let mounted = true;
+    const client = supabase;
 
     const applySession = (session: Session | null, event?: string) => {
       if (!mounted) return;
@@ -343,31 +469,33 @@ export default function App() {
       setSupabaseUser(session?.user ?? null);
       if (!session?.user) {
         loadedUidRef.current = null;
+        setUserProfile(null);
+        setProfileLoading(false);
+        setProfileError('');
+        setAppNotifications([]);
+        setUnreadNotifCount(0);
+        setPendingRequestsCount(0);
         setWorkspaceLoaded(false);
         setWorkspaceLoading(false);
         setWorkspaceError('');
-        const localData = loadState();
-        latestStateRef.current = localData;
-        setState(localData);
-        const localPin = getAuth();
-        setAuthRecord(localPin);
-        if (!localPin || isAutostartMode() || isSessionActive()) {
-          setAuthenticated(true);
-        }
         return;
       }
-      if (loadedUidRef.current !== session.user.id) {
-        void loadCloudWorkspace(session);
-      }
+      void loadUserProfileAndGate(session, { loadWorkspaceIfAllowed: true });
     };
 
-    void supabase.auth.getSession().then(({ data }) => {
+    const bootAuth = async () => {
+      if (shouldClearUnrememberedSession()) {
+        await client.auth.signOut().catch(() => undefined);
+      }
+      const { data } = await client.auth.getSession();
       applySession(data.session ?? null);
-    });
+    };
+
+    void bootAuth();
 
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange((event, session) => {
+    } = client.auth.onAuthStateChange((event, session) => {
       applySession(session ?? null, event);
     });
 
@@ -375,7 +503,78 @@ export default function App() {
       mounted = false;
       subscription.unsubscribe();
     };
-  }, [loadCloudWorkspace]);
+  }, [loadUserProfileAndGate]);
+
+  // Real-time Supabase subscriptions for notifications & account approval updates
+  useEffect(() => {
+    if (!supabase || !supabaseUser) return;
+    const client = supabase;
+    const uid = supabaseUser.id;
+    const isMgr = isApprovedManagerProfile(userProfile);
+
+    const channel = client
+      .channel(`rbac-realtime-${uid}`)
+      .on(
+        'postgres_changes',
+        {
+          event: 'INSERT',
+          schema: 'public',
+          table: 'app_notifications',
+          filter: `recipient_id=eq.${uid}`,
+        },
+        (payload) => {
+          void refreshNotifications();
+          const row = payload.new as Record<string, unknown> | undefined;
+          if (row?.title) {
+            showToast(String(row.title));
+          }
+          if (row?.notification_type === 'registration_request') {
+            setRegRealtimeTick((t) => t + 1);
+            setPendingRequestsCount((c) => c + 1);
+          }
+        },
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: 'UPDATE',
+          schema: 'public',
+          table: 'profiles',
+          filter: `id=eq.${uid}`,
+        },
+        () => {
+          void client.auth.getSession().then(({ data }) => {
+            if (data.session) {
+              void loadUserProfileAndGate(data.session, { loadWorkspaceIfAllowed: true });
+            }
+          });
+        },
+      );
+
+    if (isMgr) {
+      channel.on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'profiles',
+        },
+        () => {
+          setRegRealtimeTick((t) => t + 1);
+          void client.auth.getSession().then(({ data }) => {
+            if (data.session) {
+              void loadUserProfileAndGate(data.session, { loadWorkspaceIfAllowed: false });
+            }
+          });
+        },
+      );
+    }
+
+    channel.subscribe();
+    return () => {
+      void client.removeChannel(channel);
+    };
+  }, [loadUserProfileAndGate, refreshNotifications, showToast, supabaseUser, userProfile]);
 
   useEffect(() => {
     if (saveTick === 0 || !loadedUidRef.current || !supabase) return;
@@ -411,10 +610,26 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [saveTick, showToast]);
 
-  const isAdmin = curUser === 'admin';
+  const isApprovedSession = !isSupabaseConfigured
+    ? true
+    : Boolean(supabaseUser && userProfile && evaluateAccessGate(userProfile).allowed);
+  const isManager = isSupabaseConfigured
+    ? isApprovedManagerProfile(userProfile) && curUser === 'admin'
+    : curUser === 'admin';
+  const isAdmin = isManager;
   const meStaff = isAdmin ? null : state.staff.find((s) => String(s.id) === curUser) || null;
-  const canEdit = isAdmin || Boolean(meStaff?.canEdit);
-  const who = isAdmin ? state.settings.owner || 'Admin' : meStaff?.name || 'Staff';
+  const canEditCustomers =
+    isAdmin || (userProfile ? userProfile.permissions.canEditCustomers : Boolean(meStaff?.canEdit));
+  const canEditProducts =
+    isAdmin || (userProfile ? userProfile.permissions.canEditProducts : Boolean(meStaff?.canEdit));
+  const canCancelBills =
+    isAdmin || (userProfile ? userProfile.permissions.canCancelBills : Boolean(meStaff?.canEdit));
+  const canEdit = isAdmin || Boolean(meStaff?.canEdit) || canCancelBills;
+  const who = userProfile
+    ? userProfile.fullName
+    : isAdmin
+      ? state.settings.owner || 'Admin'
+      : meStaff?.name || 'Staff';
 
   const appendNotification = useCallback(
     (baseState: AppState, text: string, to = 'all', byOverride?: string): AppState => {
@@ -533,11 +748,16 @@ export default function App() {
   const handleLogout = async () => {
     setStatOpen(false);
     setStatTab('Daily');
+    setNotifDropdownOpen(false);
     setSessionUser(null);
     setSessionActive(false);
     setAuthenticated(false);
     setPasswordRecoveryMode(false);
     setAuthRecord(getAuth());
+    setUserProfile(null);
+    setAppNotifications([]);
+    setUnreadNotifCount(0);
+    setPendingRequestsCount(0);
     loadedUidRef.current = null;
     setWorkspaceLoaded(false);
     try {
@@ -854,8 +1074,8 @@ export default function App() {
 
   const handleCancelBill = useCallback(
     async (invoiceId: string, reason?: string): Promise<boolean> => {
-      if (!canEdit) {
-        showToast('Admin or Edit access required to cancel bills');
+      if (!canCancelBills) {
+        showToast('Manager or Cancel-Bill permission required to cancel bills');
         return false;
       }
       const cancelledAt = new Date().toISOString();
@@ -914,7 +1134,7 @@ export default function App() {
       showToast(`Bill ${invoiceId} marked as Cancelled`);
       return true;
     },
-    [appendNotification, canEdit, commitState, isAdmin, showToast, supabaseUser, who],
+    [appendNotification, canCancelBills, commitState, isAdmin, showToast, supabaseUser, who],
   );
 
   const openWaLink = (inv: Invoice) => {
@@ -1062,6 +1282,84 @@ export default function App() {
     getOptimizedCloudinaryUrl(state.settings.logoUrl, { width: 420, crop: 'limit' }) ||
     ASSET_IMAGES.logo;
 
+  const mustShowAuthGate =
+    isSupabaseConfigured &&
+    (!authReady ||
+      !supabaseUser ||
+      !isApprovedSession ||
+      passwordRecoveryMode ||
+      workspaceLoading ||
+      (Boolean(workspaceError) && !workspaceLoaded));
+
+  if (mustShowAuthGate) {
+    return (
+      <AuthOverlay
+        authReady={authReady}
+        supabaseUser={supabaseUser}
+        userProfile={userProfile}
+        profileLoading={profileLoading}
+        profileError={profileError}
+        passwordRecoveryMode={passwordRecoveryMode}
+        workspaceLoading={workspaceLoading}
+        workspaceError={workspaceError}
+        authRecord={authRecord}
+        defaultOwnerName={state.settings.owner}
+        logoUrl={state.settings.logoUrl}
+        staff={state.staff}
+        onPasswordRecoveryDone={() => {
+          setPasswordRecoveryMode(false);
+          setAuthModalOpen(false);
+          showToast('Password updated successfully');
+        }}
+        onRefreshProfile={() => {
+          if (supabase) {
+            void supabase.auth.getSession().then(({ data }) => {
+              if (data.session) {
+                void loadUserProfileAndGate(data.session, { loadWorkspaceIfAllowed: true });
+              }
+            });
+          }
+        }}
+        onRetryWorkspace={() => {
+          if (supabase) {
+            void supabase.auth.getSession().then(({ data }) => {
+              if (data.session) void loadCloudWorkspace(data.session);
+            });
+          }
+        }}
+        onSupabaseSignOut={() => {
+          void handleLogout();
+        }}
+        onSuccess={(userKey, ownerName) => {
+          if (ownerName) {
+            commitState((prev) => ({
+              ...prev,
+              settings: { ...prev.settings, owner: ownerName },
+            }));
+          }
+          setCurUser(userKey);
+          setAuthRecord(getAuth());
+          setAuthenticated(true);
+          setPage('dashboard');
+        }}
+        onFailLog={(txt) => {
+          commitState((prev) => appendNotification(prev, txt, 'admin', 'Security'));
+        }}
+        onWipeReset={() => {
+          saveAuth(null);
+          localStorage.clear();
+          sessionStorage.clear();
+          const fresh = createEmptyState();
+          saveState(fresh);
+          latestStateRef.current = fresh;
+          setState(fresh);
+          setAuthRecord(null);
+          setAuthenticated(false);
+        }}
+      />
+    );
+  }
+
   return (
     <>
       <div className="app">
@@ -1081,7 +1379,15 @@ export default function App() {
                     onClick={() => go(n.id)}
                   >
                     <Icon name={n.icon} />
-                    {n.label}
+                    <span className="flex-1 text-left">{n.label}</span>
+                    {n.id === 'registrations' && pendingRequestsCount > 0 && (
+                      <span
+                        data-testid="sidebar-pending-badge"
+                        className="ml-auto inline-flex min-w-[20px] items-center justify-center rounded-full bg-orange-500 px-1.5 py-0.5 text-[10px] font-bold text-white"
+                      >
+                        {pendingRequestsCount}
+                      </span>
+                    )}
                   </button>
                 );
               }
@@ -1187,33 +1493,67 @@ export default function App() {
                 </svg>
               </a>
 
-              <button
-                type="button"
-                className="bell"
-                aria-label="Notifications"
-                onClick={() => {
-                  commitState((prev) => ({
-                    ...prev,
-                    notifs: (prev.notifs || []).map((n) => ({
-                      ...n,
-                      seen: { ...(n.seen || {}), [curUser]: true },
-                    })),
-                  }));
-                  setActionModal({ type: 'notifications' });
-                }}
-              >
-                <Icon name="bell" />
-                <b>{alertsCount}</b>
-              </button>
+              <div className="relative">
+                <button
+                  type="button"
+                  className="bell"
+                  aria-label="Notifications"
+                  data-testid="header-bell-button"
+                  onClick={() => {
+                    if (isSupabaseConfigured && supabaseUser) {
+                      setNotifDropdownOpen((v) => !v);
+                    } else {
+                      commitState((prev) => ({
+                        ...prev,
+                        notifs: (prev.notifs || []).map((n) => ({
+                          ...n,
+                          seen: { ...(n.seen || {}), [curUser]: true },
+                        })),
+                      }));
+                      setActionModal({ type: 'notifications' });
+                    }
+                  }}
+                >
+                  <Icon name="bell" />
+                  <b>{Math.min(99, unreadNotifCount + alertsCount)}</b>
+                </button>
+                <NotificationDropdown
+                  open={notifDropdownOpen}
+                  notifications={appNotifications}
+                  unreadCount={unreadNotifCount}
+                  legacyAlertsCount={alertsCount}
+                  isManager={isManager}
+                  onClose={() => setNotifDropdownOpen(false)}
+                  onMarkRead={(id) => void handleMarkNotificationRead(id)}
+                  onMarkAllRead={() => void handleMarkAllNotificationsRead()}
+                  onOpenRegistrations={() => go('registrations')}
+                  onOpenLegacyAlerts={() => {
+                    commitState((prev) => ({
+                      ...prev,
+                      notifs: (prev.notifs || []).map((n) => ({
+                        ...n,
+                        seen: { ...(n.seen || {}), [curUser]: true },
+                      })),
+                    }));
+                    setActionModal({ type: 'notifications' });
+                  }}
+                />
+              </div>
 
               <div className="user">
                 <div className="av">
                   <Icon name="user" />
                 </div>
                 <div>
-                  <b>{meStaff ? meStaff.name : state.settings.owner}</b>
+                  <b>{userProfile ? userProfile.fullName : meStaff ? meStaff.name : state.settings.owner}</b>
                   <small>
-                    {meStaff ? `Staff · ${meStaff.canEdit ? 'Edit access' : 'Billing only'}` : 'Owner (Admin)'}
+                    {userProfile
+                      ? userProfile.role === 'Manager'
+                        ? 'Manager (Admin)'
+                        : 'Executive (Approved)'
+                      : meStaff
+                        ? `Staff · ${meStaff.canEdit ? 'Edit access' : 'Billing only'}`
+                        : 'Owner (Admin)'}
                   </small>
                 </div>
               </div>
@@ -1624,7 +1964,7 @@ export default function App() {
                 customers={state.customers}
                 supabaseUser={supabaseUser}
                 syncVersion={syncVersion}
-                canCancel={canEdit}
+                canCancel={canCancelBills}
                 onNewBill={() => go('newbill')}
                 onViewBill={(inv) => {
                   setViewInvSnapshot(inv);
@@ -1651,27 +1991,39 @@ export default function App() {
               />
             )}
 
-            {page !== 'dashboard' && page !== 'newbill' && page !== 'totalbills' && (
+            {page === 'registrations' && isManager && supabaseUser && (
+              <RegistrationRequestsPage
+                currentUserId={supabaseUser.id}
+                realtimeTick={regRealtimeTick}
+                onCountsChange={(pending) => setPendingRequestsCount(pending)}
+                onToast={(msg) => showToast(msg)}
+              />
+            )}
+
+            {page !== 'dashboard' &&
+              page !== 'newbill' &&
+              page !== 'totalbills' &&
+              page !== 'registrations' && (
               <SecondaryPages
                 page={page}
                 state={state}
                 isAdmin={isAdmin}
                 onGo={go}
                 onOpenModal={(m) => {
-                  if (m.type === 'customer' && m.idx != null && !canEdit) {
-                    showToast('Edit access needs admin approval – tap "Request Edit"');
+                  if (m.type === 'customer' && m.idx != null && !canEditCustomers) {
+                    showToast('Customer edit permission required – ask your Manager');
                     return;
                   }
-                  if (m.type === 'product' && m.idx != null && !canEdit) {
-                    showToast('Edit access needs admin approval – tap "Request Edit"');
+                  if (m.type === 'product' && m.idx != null && !canEditProducts) {
+                    showToast('Product edit permission required – ask your Manager');
                     return;
                   }
                   if (m.type === 'stock' && m.idx != null && !canEdit) {
-                    showToast('Edit access needs admin approval – tap "Request Edit"');
+                    showToast('Edit access needs Manager approval');
                     return;
                   }
                   if ((m.type === 'staff' || m.type === 'changePin') && !isAdmin) {
-                    showToast('Admin only');
+                    showToast('Manager only');
                     return;
                   }
                   setActionModal(m);
@@ -2216,14 +2568,14 @@ export default function App() {
         />
       )}
 
-      {/* Auth Setup / Login Modal */}
-      {(authModalOpen ||
-        passwordRecoveryMode ||
-        (Boolean(authRecord) && !authenticated) ||
-        (Boolean(supabaseUser) && (workspaceLoading || (Boolean(workspaceError) && !workspaceLoaded)))) && (
+      {/* Auth Setup / Terminal PIN Modal */}
+      {(authModalOpen || (Boolean(authRecord) && !authenticated)) && (
         <AuthOverlay
           authReady={authReady}
           supabaseUser={supabaseUser}
+          userProfile={userProfile}
+          profileLoading={profileLoading}
+          profileError={profileError}
           passwordRecoveryMode={passwordRecoveryMode}
           workspaceLoading={workspaceLoading}
           workspaceError={workspaceError}
@@ -2232,7 +2584,7 @@ export default function App() {
           logoUrl={state.settings.logoUrl}
           staff={state.staff}
           onClose={
-            !passwordRecoveryMode && !(Boolean(authRecord) && !authenticated)
+            !(Boolean(authRecord) && !authenticated)
               ? () => {
                   setAuthModalOpen(false);
                   setWorkspaceError('');
@@ -2243,6 +2595,15 @@ export default function App() {
             setPasswordRecoveryMode(false);
             setAuthModalOpen(false);
             showToast('Password updated successfully');
+          }}
+          onRefreshProfile={() => {
+            if (supabase) {
+              void supabase.auth.getSession().then(({ data }) => {
+                if (data.session) {
+                  void loadUserProfileAndGate(data.session, { loadWorkspaceIfAllowed: true });
+                }
+              });
+            }
           }}
           onRetryWorkspace={() => {
             if (supabase) {

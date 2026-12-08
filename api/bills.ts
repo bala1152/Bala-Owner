@@ -1,7 +1,9 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { getOrSyncUserProfile, HttpError } from '../src/lib/supabase-auth-admin.ts';
 import { cancelUserBill, fetchUserTotalBills } from '../src/lib/supabase-bills.ts';
 import { getSupabaseServerStatus } from '../src/lib/supabase-server.ts';
 import { verifyBearerHeader } from '../src/middleware/auth.ts';
+import { evaluateAccessGate } from '../src/utils/rbac.ts';
 import { readJsonBody, sendJson } from './_cloudinary.ts';
 
 export default async function handler(
@@ -30,6 +32,17 @@ export default async function handler(
   }
 
   try {
+    const profile = await getOrSyncUserProfile(authenticatedUser);
+    const gate = evaluateAccessGate(profile);
+    if (!gate.allowed) {
+      sendJson(res, 403, {
+        error: gate.message,
+        approvalStatus: gate.status,
+        code: `ACCOUNT_${gate.status.toUpperCase()}`,
+      });
+      return;
+    }
+
     if (req.method === 'GET') {
       const parsedUrl = new URL(req.url || '/api/bills', 'http://localhost');
       const sp = parsedUrl.searchParams;
@@ -48,9 +61,18 @@ export default async function handler(
     }
 
     if (req.method === 'PATCH') {
+      if (profile.role !== 'Manager' && !profile.permissions.canCancelBills) {
+        sendJson(res, 403, {
+          error: 'Forbidden: Only a Manager or authorized Executive can cancel bills.',
+        });
+        return;
+      }
       const body = await readJsonBody(req);
       const invoiceCode = typeof body.invoiceCode === 'string' ? body.invoiceCode : '';
-      const cancelledBy = typeof body.cancelledBy === 'string' ? body.cancelledBy : '';
+      const cancelledBy =
+        typeof body.cancelledBy === 'string' && body.cancelledBy.trim()
+          ? body.cancelledBy
+          : profile.fullName;
       const reason = typeof body.reason === 'string' ? body.reason : undefined;
       if (!invoiceCode.trim()) {
         sendJson(res, 400, { error: 'Invoice number is required.' });
@@ -64,6 +86,10 @@ export default async function handler(
     res.setHeader('Allow', 'GET, PATCH');
     sendJson(res, 405, { error: 'Method not allowed' });
   } catch (error) {
+    if (error instanceof HttpError) {
+      sendJson(res, error.status, { error: error.message, code: error.code });
+      return;
+    }
     console.error('Bills API error:', error);
     sendJson(res, 500, {
       error: error instanceof Error ? error.message : 'Database request failed.',

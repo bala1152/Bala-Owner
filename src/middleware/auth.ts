@@ -1,5 +1,8 @@
 import type { NextFunction, Request, Response } from 'express';
+import { getOrSyncUserProfile, HttpError } from '../lib/supabase-auth-admin.ts';
 import { getSupabaseServerStatus, verifySupabaseAccessToken } from '../lib/supabase-server.ts';
+import type { UserProfile } from '../types/auth.ts';
+import { evaluateAccessGate, isApprovedManagerProfile } from '../utils/rbac.ts';
 
 export interface AuthenticatedUser {
   id: string;
@@ -10,6 +13,7 @@ export interface AuthenticatedUser {
 
 export interface AuthRequest extends Request {
   user?: AuthenticatedUser;
+  profile?: UserProfile;
 }
 
 export async function verifyBearerHeader(authHeader?: string): Promise<AuthenticatedUser | null> {
@@ -50,4 +54,58 @@ export const requireAuth = async (
     console.error('Error verifying Supabase session token:', error);
     res.status(401).json({ error: 'Unauthorized: Invalid or expired session' });
   }
+};
+
+/**
+ * Verifies valid Supabase session AND enforces approval_status === 'Approved'.
+ * Pending, Rejected, and Suspended accounts are blocked with 403 Forbidden.
+ */
+export const requireApprovedAuth = async (
+  req: AuthRequest,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
+  await requireAuth(req, res, async () => {
+    try {
+      const profile = await getOrSyncUserProfile(req.user!);
+      const decision = evaluateAccessGate(profile);
+      if (!decision.allowed) {
+        res.status(403).json({
+          error: decision.message,
+          approvalStatus: decision.status,
+          code: `ACCOUNT_${decision.status.toUpperCase()}`,
+        });
+        return;
+      }
+      req.profile = profile;
+      next();
+    } catch (error) {
+      if (error instanceof HttpError) {
+        res.status(error.status).json({ error: error.message, code: error.code });
+        return;
+      }
+      console.error('Approval gate check failed:', error);
+      res.status(500).json({ error: 'Failed to verify account approval status.' });
+    }
+  });
+};
+
+/**
+ * Verifies valid Supabase session AND Approved Manager role.
+ */
+export const requireManager = async (
+  req: AuthRequest,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
+  await requireApprovedAuth(req, res, () => {
+    if (!isApprovedManagerProfile(req.profile)) {
+      res.status(403).json({
+        error: 'Forbidden: Only authorized Managers can perform this action.',
+        code: 'MANAGER_REQUIRED',
+      });
+      return;
+    }
+    next();
+  });
 };

@@ -9,17 +9,43 @@ import {
   handleCloudinaryDelete,
   handleCloudinarySign,
 } from './api/_cloudinary.ts';
+import {
+  ensureInitialManagerProvisioned,
+  getManagerProvisionStatus,
+  getOrSyncUserProfile,
+  HttpError,
+  listRegistrationProfiles,
+  listUserNotifications,
+  markNotificationsRead,
+  registerUserAccount,
+  reviewRegistrationProfile,
+} from './src/lib/supabase-auth-admin.ts';
 import { cancelUserBill, fetchUserTotalBills } from './src/lib/supabase-bills.ts';
-import { getSupabaseServerStatus } from './src/lib/supabase-server.ts';
+import { getPublicSupabaseConfig, getSupabaseServerStatus } from './src/lib/supabase-server.ts';
 import {
   loadUserWorkspace,
   saveUserWorkspace,
   validateWorkspacePayload,
 } from './src/lib/supabase-workspace.ts';
-import { type AuthRequest, requireAuth } from './src/middleware/auth.ts';
+import {
+  type AuthRequest,
+  requireApprovedAuth,
+  requireAuth,
+  requireManager,
+} from './src/middleware/auth.ts';
+import type { RegistrationReviewAction, UserRole } from './src/types/auth.ts';
+import { evaluateAccessGate, isApprovedManagerProfile } from './src/utils/rbac.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+const VALID_REVIEW_ACTIONS = new Set<RegistrationReviewAction>([
+  'approve',
+  'reject',
+  'suspend',
+  'activate',
+  'update_permissions',
+]);
 
 async function startServer() {
   const app = express();
@@ -30,19 +56,215 @@ async function startServer() {
   app.disable('x-powered-by');
   app.use(express.json({ limit: '5mb' }));
 
+  // Idempotent initial Manager account provisioning on server startup
+  void ensureInitialManagerProvisioned().then((res) => {
+    if (res.provisioned) {
+      console.log('Initial Manager account verified/provisioned.');
+    } else if (res.skipped) {
+      console.log(`Initial Manager provisioning skipped: ${res.skipped}`);
+    }
+  });
+
   app.get('/api/health', (_req, res) => {
     const cloudinary = getCloudinaryStatus();
     const supabase = getSupabaseServerStatus();
+    const manager = getManagerProvisionStatus();
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
       supabaseConfigured: supabase.configured,
+      supabaseAdminConfigured: supabase.adminConfigured,
+      initialManagerPasswordConfigured: supabase.initialManagerPasswordConfigured,
+      initialManagerProvisioned: manager.provisioned,
       cloudinaryConfigured: cloudinary.configured,
       cloudinaryFolder: cloudinary.rootFolder,
     });
   });
 
-  app.get('/api/workspace', requireAuth, async (req: AuthRequest, res) => {
+  // Public browser-safe Supabase config fallback (URL + anon/publishable key ONLY; never service role key)
+  app.get('/api/config/supabase', (_req, res) => {
+    const cfg = getPublicSupabaseConfig();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      configured: cfg.configured,
+      url: cfg.configured ? cfg.url : '',
+      anonKey: cfg.configured ? cfg.anonKey : '',
+    });
+  });
+
+  // Public registration (NEVER self-grants Manager role; always sets role='Executive', approval_status='Pending')
+  app.post('/api/auth/register', async (req, res) => {
+    if (!getSupabaseServerStatus().configured) {
+      res.status(503).json({ error: 'Authentication service is not configured.' });
+      return;
+    }
+    try {
+      await ensureInitialManagerProvisioned();
+      const body =
+        req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const result = await registerUserAccount({
+        fullName: typeof body.fullName === 'string' ? body.fullName : '',
+        email: typeof body.email === 'string' ? body.email : '',
+        password: typeof body.password === 'string' ? body.password : '',
+        confirmPassword: typeof body.confirmPassword === 'string' ? body.confirmPassword : '',
+        requestedRole: typeof body.requestedRole === 'string' ? body.requestedRole : 'Executive',
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(201).json(result);
+    } catch (error) {
+      if (error instanceof HttpError) {
+        res.status(error.status).json({ error: error.message, code: error.code });
+        return;
+      }
+      console.error('POST /api/auth/register failed:', error);
+      res.status(500).json({ error: 'Unable to complete registration. Please try again.' });
+    }
+  });
+
+  // Authenticated profile + access gate check (accessible to Pending/Rejected/Suspended so UI shows exact status)
+  app.get('/api/auth/me', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      await ensureInitialManagerProvisioned();
+      const profile = await getOrSyncUserProfile(req.user!);
+      const gate = evaluateAccessGate(profile);
+      const { notifications, unreadCount } = await listUserNotifications(req.user!);
+      let pendingRequestsCount = 0;
+
+      if (isApprovedManagerProfile(profile)) {
+        const reg = await listRegistrationProfiles(req.user!, 'Pending');
+        pendingRequestsCount = reg.counts.pending;
+      }
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        profile,
+        accessAllowed: gate.allowed,
+        gateMessage: gate.message,
+        unreadNotifications: unreadCount,
+        pendingRequestsCount,
+        notifications,
+      });
+    } catch (error) {
+      if (error instanceof HttpError) {
+        res.status(error.status).json({ error: error.message, code: error.code });
+        return;
+      }
+      console.error('GET /api/auth/me failed:', error);
+      res.status(500).json({ error: 'Unable to load account profile.' });
+    }
+  });
+
+  // Manager-only Registration Requests & Employee Management API
+  app.get('/api/admin/registrations', requireManager, async (req: AuthRequest, res) => {
+    try {
+      const status = typeof req.query.status === 'string' ? req.query.status : 'all';
+      const result = await listRegistrationProfiles(req.user!, status);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(result);
+    } catch (error) {
+      if (error instanceof HttpError) {
+        res.status(error.status).json({ error: error.message, code: error.code });
+        return;
+      }
+      console.error('GET /api/admin/registrations failed:', error);
+      res.status(500).json({ error: 'Failed to load registration requests.' });
+    }
+  });
+
+  app.patch('/api/admin/registrations', requireManager, async (req: AuthRequest, res) => {
+    try {
+      const body =
+        req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const userId = typeof body.userId === 'string' ? body.userId : '';
+      const action = typeof body.action === 'string' ? body.action : '';
+      if (!VALID_REVIEW_ACTIONS.has(action as RegistrationReviewAction)) {
+        res.status(400).json({ error: 'Invalid review action.' });
+        return;
+      }
+      const grantRole: UserRole | undefined =
+        body.grantRole === 'Manager' || body.grantRole === 'Executive'
+          ? body.grantRole
+          : undefined;
+      const reason = typeof body.reason === 'string' ? body.reason : undefined;
+      const rawPerms =
+        body.permissions && typeof body.permissions === 'object'
+          ? (body.permissions as Record<string, unknown>)
+          : undefined;
+
+      const updated = await reviewRegistrationProfile(req.user!, req.profile!, {
+        userId,
+        action: action as RegistrationReviewAction,
+        grantRole,
+        reason,
+        permissions: rawPerms
+          ? {
+              canEditCustomers:
+                typeof rawPerms.canEditCustomers === 'boolean'
+                  ? rawPerms.canEditCustomers
+                  : undefined,
+              canEditProducts:
+                typeof rawPerms.canEditProducts === 'boolean'
+                  ? rawPerms.canEditProducts
+                  : undefined,
+              canCancelBills:
+                typeof rawPerms.canCancelBills === 'boolean' ? rawPerms.canCancelBills : undefined,
+            }
+          : undefined,
+      });
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, profile: updated });
+    } catch (error) {
+      if (error instanceof HttpError) {
+        res.status(error.status).json({ error: error.message, code: error.code });
+        return;
+      }
+      console.error('PATCH /api/admin/registrations failed:', error);
+      res.status(500).json({ error: 'Registration review failed.' });
+    }
+  });
+
+  // Real-Time Account & Approval Notifications API
+  app.get('/api/notifications', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const result = await listUserNotifications(req.user!);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(result);
+    } catch (error) {
+      if (error instanceof HttpError) {
+        res.status(error.status).json({ error: error.message, code: error.code });
+        return;
+      }
+      console.error('GET /api/notifications failed:', error);
+      res.status(500).json({ error: 'Failed to load notifications.' });
+    }
+  });
+
+  app.patch('/api/notifications', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const body =
+        req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const markAll = Boolean(body.markAll);
+      const ids = Array.isArray(body.ids)
+        ? body.ids.filter((x): x is string => typeof x === 'string')
+        : typeof body.id === 'string'
+          ? [body.id]
+          : [];
+      const result = await markNotificationsRead(req.user!, { ids, markAll });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, ...result });
+    } catch (error) {
+      if (error instanceof HttpError) {
+        res.status(error.status).json({ error: error.message, code: error.code });
+        return;
+      }
+      console.error('PATCH /api/notifications failed:', error);
+      res.status(500).json({ error: 'Failed to update notifications.' });
+    }
+  });
+
+  // Protected Workspace routes (ONLY Approved accounts)
+  app.get('/api/workspace', requireApprovedAuth, async (req: AuthRequest, res) => {
     try {
       const workspace = await loadUserWorkspace(req.user!);
       res.setHeader('Cache-Control', 'no-store');
@@ -55,7 +277,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/workspace', requireAuth, async (req: AuthRequest, res) => {
+  app.post('/api/workspace', requireApprovedAuth, async (req: AuthRequest, res) => {
     try {
       const body =
         req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
@@ -71,7 +293,7 @@ async function startServer() {
     }
   });
 
-  app.put('/api/workspace', requireAuth, async (req: AuthRequest, res) => {
+  app.put('/api/workspace', requireApprovedAuth, async (req: AuthRequest, res) => {
     try {
       const body =
         req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
@@ -91,7 +313,8 @@ async function startServer() {
     }
   });
 
-  app.get('/api/bills', requireAuth, async (req: AuthRequest, res) => {
+  // Protected Total Bills routes (ONLY Approved accounts; cancel requires Manager or canCancelBills)
+  app.get('/api/bills', requireApprovedAuth, async (req: AuthRequest, res) => {
     try {
       const q = req.query;
       const result = await fetchUserTotalBills(req.user!, {
@@ -114,12 +337,21 @@ async function startServer() {
     }
   });
 
-  app.patch('/api/bills', requireAuth, async (req: AuthRequest, res) => {
+  app.patch('/api/bills', requireApprovedAuth, async (req: AuthRequest, res) => {
     try {
+      if (req.profile!.role !== 'Manager' && !req.profile!.permissions.canCancelBills) {
+        res.status(403).json({
+          error: 'Forbidden: Only a Manager or authorized Executive can cancel bills.',
+        });
+        return;
+      }
       const body =
         req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
       const invoiceCode = typeof body.invoiceCode === 'string' ? body.invoiceCode : '';
-      const cancelledBy = typeof body.cancelledBy === 'string' ? body.cancelledBy : '';
+      const cancelledBy =
+        typeof body.cancelledBy === 'string' && body.cancelledBy.trim()
+          ? body.cancelledBy
+          : req.profile!.fullName;
       const reason = typeof body.reason === 'string' ? body.reason : undefined;
       if (!invoiceCode.trim()) {
         res.status(400).json({ error: 'Invoice number is required.' });
@@ -136,7 +368,8 @@ async function startServer() {
     }
   });
 
-  app.post('/api/cloudinary/sign', requireAuth, (req: AuthRequest, res) => {
+  // Protected Cloudinary routes (ONLY Approved accounts)
+  app.post('/api/cloudinary/sign', requireApprovedAuth, (req: AuthRequest, res) => {
     const body =
       req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
     const result = handleCloudinarySign(req.headers, body);
@@ -144,7 +377,7 @@ async function startServer() {
     res.status(result.status).json(result.body);
   });
 
-  app.post('/api/cloudinary/delete', requireAuth, async (req: AuthRequest, res) => {
+  app.post('/api/cloudinary/delete', requireApprovedAuth, async (req: AuthRequest, res) => {
     const body =
       req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
     const result = await handleCloudinaryDelete(req.headers, body);
