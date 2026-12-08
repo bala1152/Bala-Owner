@@ -35,6 +35,7 @@ export default async function handler(
       ok: true,
       accessToken: session.accessToken,
       refreshToken: session.refreshToken,
+      staffName: session.staffName,
     });
   } catch (error) {
     if (error instanceof HttpError) {

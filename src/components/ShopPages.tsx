@@ -121,6 +121,7 @@ export const SecondaryPages: React.FC<PagesProps & { page: string }> = ({
   const [previewDesign, setPreviewDesign] = useState<DesignFile | null>(null);
   const [logoUploading, setLogoUploading] = useState(false);
   const [logoUploadErr, setLogoUploadErr] = useState('');
+  const [staffCodeFormOpen, setStaffCodeFormOpen] = useState(false);
   const [settingsForm, setSettingsForm] = useState<AppSettings>(() => ({
     ...state.settings,
     upiId: state.settings.upiId || DEFAULT_UPI_CONFIG.pa,
@@ -1456,9 +1457,27 @@ export const SecondaryPages: React.FC<PagesProps & { page: string }> = ({
             <h2>Staff Management</h2>
             <p>Team members, login &amp; edit access</p>
           </div>
-          <button type="button" className="btn p" onClick={() => onOpenModal({ type: 'staff' })}>
-            <Icon name="plus" inline /> Add Staff
-          </button>
+          <div className="flex flex-wrap gap-2">
+            {canManageAdminSecret && (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  setStaffCodeFormOpen(true);
+                  window.setTimeout(() => {
+                    document
+                      .getElementById('staff-login-codes-card')
+                      ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                  }, 40);
+                }}
+              >
+                <Icon name="plus" inline /> Create Staff Code
+              </button>
+            )}
+            <button type="button" className="btn p" onClick={() => onOpenModal({ type: 'staff' })}>
+              <Icon name="plus" inline /> Add Staff
+            </button>
+          </div>
         </div>
         <div className="k3">
           <div className="card">
@@ -1592,6 +1611,15 @@ export const SecondaryPages: React.FC<PagesProps & { page: string }> = ({
             </div>
           )}
         </div>
+        {isAdmin && (
+          <AdminSecretCard
+            canManage={canManageAdminSecret}
+            staffList={state.staff.map((s) => ({ id: String(s.id), name: s.name, role: s.role }))}
+            onToast={onToast}
+            formOpen={staffCodeFormOpen}
+            onFormOpenChange={setStaffCodeFormOpen}
+          />
+        )}
       </>
     );
   }
@@ -1872,9 +1900,6 @@ export const SecondaryPages: React.FC<PagesProps & { page: string }> = ({
             </button>
           </div>
         </div>
-        {isAdmin && (
-          <AdminSecretCard canManage={canManageAdminSecret} onToast={onToast} />
-        )}
         <p className="mut mt-2 text-xs">
           Data is stored in this browser on this device. Export a backup regularly.
         </p>

@@ -10,11 +10,11 @@ import {
   handleCloudinarySign,
 } from './api/_cloudinary.ts';
 import {
+  createOrUpdateStaffCode,
   extractClientIp,
-  getAdminSecretStatus,
+  getStaffCodesStatus,
   loginWithAdminSecretCode,
-  revokeAdminSecretCode,
-  setAdminSecretCode,
+  revokeStaffCode,
 } from './src/lib/admin-secret-auth.ts';
 import {
   ensureInitialManagerProvisioned,
@@ -143,8 +143,9 @@ async function startServer() {
     }
   });
 
-  // Admin Login using Manager-created secret number only (rate-limited, scrypt-verified)
+  // Admin Login using Manager-created Staff Code only (rate-limited, scrypt-verified)
   app.post('/api/auth/admin-secret-login', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     if (!getSupabaseServerStatus().configured) {
       res.status(503).json({ error: 'Authentication service is not configured.' });
       return;
@@ -155,11 +156,11 @@ async function startServer() {
       const secretNumber = typeof body.secretNumber === 'string' ? body.secretNumber : '';
       const clientIp = extractClientIp(req.headers, req.ip || req.socket?.remoteAddress);
       const session = await loginWithAdminSecretCode(secretNumber, clientIp);
-      res.setHeader('Cache-Control', 'no-store');
       res.json({
         ok: true,
         accessToken: session.accessToken,
         refreshToken: session.refreshToken,
+        staffName: session.staffName,
       });
     } catch (error) {
       if (error instanceof HttpError) {
@@ -181,11 +182,11 @@ async function startServer() {
     }
   });
 
-  // Manager-only Admin Secret Number status / create / revoke
+  // Manager-only Staff Login Codes (used on Admin Login tab)
   app.get('/api/admin/secret-code', requireManager, async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     try {
-      const status = await getAdminSecretStatus();
-      res.setHeader('Cache-Control', 'no-store');
+      const status = await getStaffCodesStatus();
       res.json(status);
     } catch (error) {
       if (error instanceof HttpError) {
@@ -196,21 +197,25 @@ async function startServer() {
         res.status(504).json({ error: 'Supabase timed out. Please retry.' });
         return;
       }
-      res.status(500).json({ error: 'Unable to load Admin secret number status.' });
+      res.status(500).json({ error: 'Unable to load staff codes.' });
     }
   });
 
   app.post('/api/admin/secret-code', requireManager, async (req: AuthRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     try {
       const body =
         req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
       const secretNumber = typeof body.secretNumber === 'string' ? body.secretNumber : '';
-      const status = await setAdminSecretCode(
+      const staffName = typeof body.staffName === 'string' ? body.staffName : '';
+      const staffId = typeof body.staffId === 'string' ? body.staffId : undefined;
+      const result = await createOrUpdateStaffCode({
         secretNumber,
-        req.profile?.fullName || req.user?.email || 'Manager',
-      );
-      res.setHeader('Cache-Control', 'no-store');
-      res.json({ ok: true, ...status });
+        staffName,
+        staffId,
+        createdBy: req.profile?.fullName || req.user?.email || 'Manager',
+      });
+      res.json({ ok: true, ...result.status, created: result.created });
     } catch (error) {
       if (error instanceof HttpError) {
         res.status(error.status).json({ error: error.message, code: error.code });
@@ -220,21 +225,25 @@ async function startServer() {
         res.status(504).json({ error: 'Supabase timed out. Please retry.' });
         return;
       }
-      res.status(500).json({ error: 'Unable to save Admin secret number.' });
+      res.status(500).json({ error: 'Unable to save staff code.' });
     }
   });
 
-  app.delete('/api/admin/secret-code', requireManager, async (_req, res) => {
+  app.delete('/api/admin/secret-code', requireManager, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     try {
-      const status = await revokeAdminSecretCode();
-      res.setHeader('Cache-Control', 'no-store');
+      const queryId = typeof req.query.id === 'string' ? req.query.id : '';
+      const body =
+        req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const bodyId = typeof body.id === 'string' ? body.id : '';
+      const status = await revokeStaffCode(queryId || bodyId || undefined);
       res.json({ ok: true, ...status });
     } catch (error) {
       if (error instanceof HttpError) {
         res.status(error.status).json({ error: error.message, code: error.code });
         return;
       }
-      res.status(500).json({ error: 'Unable to remove Admin secret number.' });
+      res.status(500).json({ error: 'Unable to delete staff code.' });
     }
   });
 

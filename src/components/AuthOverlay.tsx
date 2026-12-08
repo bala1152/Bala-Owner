@@ -191,7 +191,7 @@ export const AuthOverlay: React.FC<AuthOverlayProps> = ({
     if (!supabase || authBusy) return;
     const clean = adminSecret.replace(/\D/g, '');
     if (clean.length < 4 || clean.length > 12) {
-      setErr('Enter the 4 to 12 digit Admin secret number.');
+      setErr('Enter the 4 to 12 digit staff code.');
       return;
     }
 
@@ -215,7 +215,7 @@ export const AuthOverlay: React.FC<AuthOverlayProps> = ({
         error?: string;
       };
       if (!resp.ok || !payload.ok || !payload.accessToken || !payload.refreshToken) {
-        throw new Error(payload.error || 'Invalid secret number. Please try again.');
+        throw new Error(payload.error || 'Invalid staff code. Please try again.');
       }
 
       onLoginChannelChange?.('admin_secret');
@@ -497,7 +497,7 @@ export const AuthOverlay: React.FC<AuthOverlayProps> = ({
           <h2>Sakthi Digital Flex</h2>
           <p>
             {authMode === 'admin_secret'
-              ? 'Enter the secret number created by the Manager to access Admin.'
+              ? 'Enter the staff code created in Staff Management to access Admin.'
               : authMode === 'register'
                 ? 'Register your employee account for Manager approval.'
                 : authMode === 'forgot'
@@ -626,7 +626,7 @@ export const AuthOverlay: React.FC<AuthOverlayProps> = ({
               data-testid="admin-secret-login-form"
             >
               <div className="f">
-                <label htmlFor="admin_secret_code">Secret Number</label>
+                <label htmlFor="admin_secret_code">Staff Code</label>
                 <div className="relative">
                   <input
                     id="admin_secret_code"
@@ -636,7 +636,7 @@ export const AuthOverlay: React.FC<AuthOverlayProps> = ({
                     maxLength={12}
                     autoComplete="one-time-code"
                     className="nm pr-10 text-center tracking-widest text-base font-semibold"
-                    placeholder="Enter secret number"
+                    placeholder="Enter staff code"
                     value={adminSecret}
                     onChange={(e) =>
                       setAdminSecret(e.target.value.replace(/\D/g, '').slice(0, 12))
@@ -645,7 +645,7 @@ export const AuthOverlay: React.FC<AuthOverlayProps> = ({
                   />
                   <button
                     type="button"
-                    aria-label={showAdminSecret ? 'Hide secret number' : 'Show secret number'}
+                    aria-label={showAdminSecret ? 'Hide staff code' : 'Show staff code'}
                     onClick={() => setShowAdminSecret((v) => !v)}
                     className="absolute right-2.5 top-1/2 -translate-y-1/2 border-0 bg-transparent p-1 text-slate-500 hover:text-slate-800 cursor-pointer"
                   >
@@ -653,7 +653,7 @@ export const AuthOverlay: React.FC<AuthOverlayProps> = ({
                   </button>
                 </div>
                 <p className="mt-1.5 text-left text-[11px] text-slate-500">
-                  Use the 4–12 digit secret number created by your Manager in Settings.
+                  Use the 4–12 digit staff code created by your Manager in Staff Management.
                 </p>
               </div>
 

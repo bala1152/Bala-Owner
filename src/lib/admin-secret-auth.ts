@@ -7,40 +7,52 @@ import {
   SupabaseUpstreamError,
 } from './supabase-server.ts';
 
-interface StoredAdminSecret {
+interface StoredStaffCode {
+  id: string;
+  staffId?: string;
+  staffName: string;
   salt: string;
   hash: string;
   length: number;
   lastTwo: string;
-  updatedAt: string;
-  updatedBy: string;
+  createdAt: string;
+  createdBy: string;
   lastUsedAt?: string;
 }
 
-export interface AdminSecretStatus {
+export interface StaffCodeSummary {
+  id: string;
+  staffId?: string;
+  staffName: string;
+  maskedHint: string;
+  length: number;
+  createdAt: string;
+  createdBy: string;
+  lastUsedAt?: string;
+}
+
+export interface StaffCodesStatus {
   configured: boolean;
-  maskedHint?: string;
-  length?: number;
-  updatedAt?: string;
-  updatedBy?: string;
-  lastUsedAt?: string;
+  codes: StaffCodeSummary[];
 }
 
-const SECRET_REGEX = /^\d{4,12}$/;
+const CODE_REGEX = /^\d{4,12}$/;
+const MAX_STAFF_CODES = 50;
+const MAX_STAFF_NAME_LEN = 60;
 const MAX_FAILED_ATTEMPTS = 5;
 const LOCK_WINDOW_MS = 5 * 60 * 1000;
 const failedAttemptsByIp = new Map<string, { count: number; resetAt: number }>();
 
 let cachedManagerUserId: { email: string; id: string; expiresAt: number } | null = null;
 
-function hashSecret(secretNumber: string, salt: string): string {
-  return crypto.scryptSync(secretNumber, salt, 64).toString('hex');
+function hashSecret(code: string, salt: string): string {
+  return crypto.scryptSync(code, salt, 64).toString('hex');
 }
 
-function verifySecretHash(secretNumber: string, stored: StoredAdminSecret): boolean {
-  if (!stored.salt || !stored.hash) return false;
-  const derived = crypto.scryptSync(secretNumber, stored.salt, 64);
-  const expected = Buffer.from(stored.hash, 'hex');
+function verifySecretHash(code: string, salt: string, hash: string): boolean {
+  if (!salt || !hash) return false;
+  const derived = crypto.scryptSync(code, salt, 64);
+  const expected = Buffer.from(hash, 'hex');
   if (derived.length !== expected.length) return false;
   return crypto.timingSafeEqual(derived, expected);
 }
@@ -50,7 +62,23 @@ function buildMaskedHint(length: number, lastTwo: string): string {
   return `${dots}${lastTwo}`;
 }
 
-export function extractClientIp(headers: Record<string, string | string[] | undefined>, fallback?: string): string {
+function toSummary(item: StoredStaffCode): StaffCodeSummary {
+  return {
+    id: item.id,
+    ...(item.staffId ? { staffId: item.staffId } : {}),
+    staffName: item.staffName,
+    maskedHint: buildMaskedHint(item.length, item.lastTwo),
+    length: item.length,
+    createdAt: item.createdAt,
+    createdBy: item.createdBy,
+    ...(item.lastUsedAt ? { lastUsedAt: item.lastUsedAt } : {}),
+  };
+}
+
+export function extractClientIp(
+  headers: Record<string, string | string[] | undefined>,
+  fallback?: string,
+): string {
   const xff = headers['x-forwarded-for'];
   const raw = Array.isArray(xff) ? xff[0] : xff;
   if (raw && typeof raw === 'string') {
@@ -75,7 +103,7 @@ function checkRateLimit(ip: string): void {
     const waitMin = Math.max(1, Math.ceil((entry.resetAt - now) / 60_000));
     throw new HttpError(
       429,
-      `Too many incorrect secret number attempts. Please try again in ${waitMin} minute${waitMin === 1 ? '' : 's'}.`,
+      `Too many incorrect staff code attempts. Please try again in ${waitMin} minute${waitMin === 1 ? '' : 's'}.`,
       'RATE_LIMITED',
     );
   }
@@ -165,73 +193,146 @@ async function getManagerAuthUser() {
   throw new HttpError(404, 'Manager account is not provisioned yet.', 'MANAGER_NOT_FOUND');
 }
 
-function parseStoredSecret(appMetadata: unknown): StoredAdminSecret | null {
-  if (!appMetadata || typeof appMetadata !== 'object') return null;
-  const raw = (appMetadata as Record<string, unknown>).admin_secret_code;
-  if (!raw || typeof raw !== 'object') return null;
-  const obj = raw as Record<string, unknown>;
-  if (typeof obj.salt !== 'string' || typeof obj.hash !== 'string') return null;
-  if (!obj.salt || !obj.hash) return null;
-  return {
-    salt: obj.salt,
-    hash: obj.hash,
-    length: typeof obj.length === 'number' ? obj.length : 6,
-    lastTwo: typeof obj.lastTwo === 'string' ? obj.lastTwo : '',
-    updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : '',
-    updatedBy: typeof obj.updatedBy === 'string' ? obj.updatedBy : 'Manager',
-    lastUsedAt: typeof obj.lastUsedAt === 'string' ? obj.lastUsedAt : undefined,
-  };
-}
+function parseStaffCodes(appMetadata: unknown): StoredStaffCode[] {
+  if (!appMetadata || typeof appMetadata !== 'object') return [];
+  const raw = (appMetadata as Record<string, unknown>).staff_login_codes;
+  if (!Array.isArray(raw)) return [];
 
-export async function getAdminSecretStatus(): Promise<AdminSecretStatus> {
-  const { managerUser } = await getManagerAuthUser();
-  const stored = parseStoredSecret(managerUser.app_metadata);
-  if (!stored) {
-    return { configured: false };
+  const result: StoredStaffCode[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    if (
+      typeof obj.id !== 'string' ||
+      !obj.id ||
+      typeof obj.salt !== 'string' ||
+      !obj.salt ||
+      typeof obj.hash !== 'string' ||
+      !obj.hash
+    ) {
+      continue;
+    }
+    result.push({
+      id: obj.id,
+      ...(typeof obj.staffId === 'string' && obj.staffId ? { staffId: obj.staffId } : {}),
+      staffName:
+        typeof obj.staffName === 'string' && obj.staffName.trim()
+          ? obj.staffName.trim().slice(0, MAX_STAFF_NAME_LEN)
+          : 'Staff',
+      salt: obj.salt,
+      hash: obj.hash,
+      length: typeof obj.length === 'number' ? obj.length : 6,
+      lastTwo: typeof obj.lastTwo === 'string' ? obj.lastTwo : '',
+      createdAt: typeof obj.createdAt === 'string' ? obj.createdAt : '',
+      createdBy: typeof obj.createdBy === 'string' ? obj.createdBy : 'Manager',
+      ...(typeof obj.lastUsedAt === 'string' && obj.lastUsedAt
+        ? { lastUsedAt: obj.lastUsedAt }
+        : {}),
+    });
   }
+  return result;
+}
+
+export async function getStaffCodesStatus(): Promise<StaffCodesStatus> {
+  const { managerUser } = await getManagerAuthUser();
+  const codes = parseStaffCodes(managerUser.app_metadata);
   return {
-    configured: true,
-    maskedHint: buildMaskedHint(stored.length, stored.lastTwo),
-    length: stored.length,
-    updatedAt: stored.updatedAt,
-    updatedBy: stored.updatedBy,
-    lastUsedAt: stored.lastUsedAt,
+    configured: codes.length > 0,
+    codes: codes.map(toSummary),
   };
 }
 
-export async function setAdminSecretCode(
-  rawSecret: string,
-  updatedBy: string,
-): Promise<AdminSecretStatus> {
-  const clean = String(rawSecret || '').trim();
-  if (!SECRET_REGEX.test(clean)) {
+export async function createOrUpdateStaffCode(input: {
+  secretNumber: string;
+  staffName: string;
+  staffId?: string;
+  createdBy: string;
+}): Promise<{ status: StaffCodesStatus; created: StaffCodeSummary }> {
+  const cleanCode = String(input.secretNumber || '').trim();
+  if (!CODE_REGEX.test(cleanCode)) {
     throw new HttpError(
       400,
-      'Secret number must contain 4 to 12 digits (numbers only).',
+      'Staff code must contain 4 to 12 digits (numbers only).',
       'INVALID_SECRET_FORMAT',
     );
   }
 
-  const { adminClient, managerUser } = await getManagerAuthUser();
-  const salt = crypto.randomBytes(16).toString('hex');
-  const hash = hashSecret(clean, salt);
-  const nowIso = new Date().toISOString();
-  const lastTwo = clean.slice(-2);
+  const cleanName = String(input.staffName || '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .slice(0, MAX_STAFF_NAME_LEN);
+  if (!cleanName) {
+    throw new HttpError(400, 'Please select or enter a staff name.', 'INVALID_STAFF_NAME');
+  }
 
-  const nextSecret: StoredAdminSecret = {
+  const cleanStaffId =
+    typeof input.staffId === 'string' && input.staffId.trim()
+      ? input.staffId.trim().slice(0, 64)
+      : undefined;
+
+  const { adminClient, managerUser } = await getManagerAuthUser();
+  const existing = parseStaffCodes(managerUser.app_metadata);
+
+  // Prevent duplicate code across different staff entries
+  const duplicate = existing.find((item) => {
+    const isSameTarget = cleanStaffId
+      ? item.staffId === cleanStaffId
+      : item.staffName.toLowerCase() === cleanName.toLowerCase();
+    if (isSameTarget) return false;
+    return verifySecretHash(cleanCode, item.salt, item.hash);
+  });
+  if (duplicate) {
+    throw new HttpError(
+      409,
+      'This staff code is already used by another staff member. Choose a different code.',
+      'DUPLICATE_STAFF_CODE',
+    );
+  }
+
+  const replaceIdx = existing.findIndex((item) =>
+    cleanStaffId
+      ? item.staffId === cleanStaffId
+      : item.staffName.toLowerCase() === cleanName.toLowerCase(),
+  );
+
+  if (replaceIdx === -1 && existing.length >= MAX_STAFF_CODES) {
+    throw new HttpError(
+      400,
+      `Maximum ${MAX_STAFF_CODES} active staff codes allowed. Delete an unused code first.`,
+      'MAX_CODES_REACHED',
+    );
+  }
+
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = hashSecret(cleanCode, salt);
+  const nowIso = new Date().toISOString();
+
+  const nextEntry: StoredStaffCode = {
+    id: replaceIdx >= 0 ? existing[replaceIdx].id : `sc_${crypto.randomBytes(8).toString('hex')}`,
+    ...(cleanStaffId ? { staffId: cleanStaffId } : {}),
+    staffName: cleanName,
     salt,
     hash,
-    length: clean.length,
-    lastTwo,
-    updatedAt: nowIso,
-    updatedBy: updatedBy.trim() || 'Manager',
+    length: cleanCode.length,
+    lastTwo: cleanCode.slice(-2),
+    createdAt: nowIso,
+    createdBy: input.createdBy.trim() || 'Manager',
   };
+
+  const nextList = [...existing];
+  if (replaceIdx >= 0) {
+    nextList[replaceIdx] = nextEntry;
+  } else {
+    nextList.unshift(nextEntry);
+  }
 
   const existingMeta =
     managerUser.app_metadata && typeof managerUser.app_metadata === 'object'
       ? { ...(managerUser.app_metadata as Record<string, unknown>) }
       : {};
-  existingMeta.admin_secret_code = nextSecret;
+  existingMeta.staff_login_codes = nextList;
+  // Clear legacy single code so only Staff Management codes are used for Admin Login
+  existingMeta.admin_secret_code = null;
 
   const { error } = await adminClient.auth.admin.updateUserById(managerUser.id, {
     app_metadata: existingMeta,
@@ -241,28 +342,34 @@ export async function setAdminSecretCode(
     if (isTimeoutOrUpstreamError(error)) {
       throw new SupabaseUpstreamError(
         504,
-        'Supabase timed out while saving the secret number. Please retry.',
+        'Supabase timed out while saving the staff code. Please retry.',
         'SUPABASE_TIMEOUT',
       );
     }
-    throw new HttpError(500, 'Failed to save Admin secret number.');
+    throw new HttpError(500, 'Failed to save staff code.');
   }
 
   return {
-    configured: true,
-    maskedHint: buildMaskedHint(nextSecret.length, nextSecret.lastTwo),
-    length: nextSecret.length,
-    updatedAt: nextSecret.updatedAt,
-    updatedBy: nextSecret.updatedBy,
+    status: {
+      configured: nextList.length > 0,
+      codes: nextList.map(toSummary),
+    },
+    created: toSummary(nextEntry),
   };
 }
 
-export async function revokeAdminSecretCode(): Promise<AdminSecretStatus> {
+export async function revokeStaffCode(codeId?: string): Promise<StaffCodesStatus> {
   const { adminClient, managerUser } = await getManagerAuthUser();
+  const existing = parseStaffCodes(managerUser.app_metadata);
+  const cleanId = typeof codeId === 'string' ? codeId.trim() : '';
+
+  const nextList = cleanId ? existing.filter((item) => item.id !== cleanId) : [];
+
   const existingMeta =
     managerUser.app_metadata && typeof managerUser.app_metadata === 'object'
       ? { ...(managerUser.app_metadata as Record<string, unknown>) }
       : {};
+  existingMeta.staff_login_codes = nextList;
   existingMeta.admin_secret_code = null;
 
   const { error } = await adminClient.auth.admin.updateUserById(managerUser.id, {
@@ -270,43 +377,53 @@ export async function revokeAdminSecretCode(): Promise<AdminSecretStatus> {
   });
 
   if (error) {
-    throw new HttpError(500, 'Failed to remove Admin secret number.');
+    throw new HttpError(500, 'Failed to delete staff code.');
   }
 
-  return { configured: false };
+  return {
+    configured: nextList.length > 0,
+    codes: nextList.map(toSummary),
+  };
 }
 
 export async function loginWithAdminSecretCode(
-  rawSecret: string,
+  rawCode: string,
   clientIp: string,
-): Promise<{ accessToken: string; refreshToken: string }> {
+): Promise<{ accessToken: string; refreshToken: string; staffName: string }> {
   checkRateLimit(clientIp);
 
-  const clean = String(rawSecret || '').trim();
-  if (!SECRET_REGEX.test(clean)) {
+  const clean = String(rawCode || '').trim();
+  if (!CODE_REGEX.test(clean)) {
     recordFailedAttempt(clientIp);
-    throw new HttpError(401, 'Invalid secret number.', 'INVALID_SECRET');
+    throw new HttpError(401, 'Invalid staff code.', 'INVALID_SECRET');
   }
 
   const { adminClient, managerUser, managerEmail } = await getManagerAuthUser();
-  const stored = parseStoredSecret(managerUser.app_metadata);
-  if (!stored) {
+  const codes = parseStaffCodes(managerUser.app_metadata);
+  if (!codes.length) {
     throw new HttpError(
       403,
-      'Admin secret number is not created yet. Ask the Manager to create one in Settings.',
+      'No staff code is created yet. Ask the Manager to create a staff code in Staff Management.',
       'SECRET_NOT_CONFIGURED',
     );
   }
 
-  const matches = verifySecretHash(clean, stored);
-  if (!matches) {
+  // Check all staff codes in the list without short-circuiting timing
+  let matched: StoredStaffCode | null = null;
+  for (const item of codes) {
+    if (verifySecretHash(clean, item.salt, item.hash) && !matched) {
+      matched = item;
+    }
+  }
+
+  if (!matched) {
     recordFailedAttempt(clientIp);
-    throw new HttpError(401, 'Invalid secret number. Please check and try again.', 'INVALID_SECRET');
+    throw new HttpError(401, 'Invalid staff code. Please check and try again.', 'INVALID_SECRET');
   }
 
   clearFailedAttempts(clientIp);
 
-  // Mint a genuine Supabase Auth session for the shop workspace without touching or exposing Manager's password
+  // Mint a genuine Supabase Auth session for the shop workspace without exposing Manager's password
   const { data: linkData, error: linkErr } = await adminClient.auth.admin.generateLink({
     type: 'magiclink',
     email: managerEmail,
@@ -342,15 +459,16 @@ export async function loginWithAdminSecretCode(
     throw new HttpError(500, 'Unable to verify Admin session. Please try again.');
   }
 
-  // Record lastUsedAt non-blocking
+  // Record lastUsedAt on the matched staff code (non-blocking)
+  const usedIso = new Date().toISOString();
+  const updatedCodes = codes.map((item) =>
+    item.id === matched!.id ? { ...item, lastUsedAt: usedIso } : item,
+  );
   const updatedMeta =
     managerUser.app_metadata && typeof managerUser.app_metadata === 'object'
       ? { ...(managerUser.app_metadata as Record<string, unknown>) }
       : {};
-  updatedMeta.admin_secret_code = {
-    ...stored,
-    lastUsedAt: new Date().toISOString(),
-  };
+  updatedMeta.staff_login_codes = updatedCodes;
   void adminClient.auth.admin
     .updateUserById(managerUser.id, { app_metadata: updatedMeta })
     .catch(() => undefined);
@@ -358,5 +476,6 @@ export async function loginWithAdminSecretCode(
   return {
     accessToken: otpData.session.access_token,
     refreshToken: otpData.session.refresh_token,
+    staffName: matched.staffName,
   };
 }

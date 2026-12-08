@@ -1,8 +1,8 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
-  getAdminSecretStatus,
-  revokeAdminSecretCode,
-  setAdminSecretCode,
+  createOrUpdateStaffCode,
+  getStaffCodesStatus,
+  revokeStaffCode,
 } from '../../src/lib/admin-secret-auth.ts';
 import { getOrSyncUserProfile, HttpError } from '../../src/lib/supabase-auth-admin.ts';
 import {
@@ -33,12 +33,12 @@ export default async function handler(
     const profile = await getOrSyncUserProfile(user);
     const gate = evaluateAccessGate(profile);
     if (!gate.allowed || !isApprovedManagerProfile(profile)) {
-      sendJson(res, 403, { error: 'Forbidden: Only authorized Managers can manage the secret number.' });
+      sendJson(res, 403, { error: 'Forbidden: Only authorized Managers can manage staff codes.' });
       return;
     }
 
     if (req.method === 'GET') {
-      const status = await getAdminSecretStatus();
+      const status = await getStaffCodesStatus();
       sendJson(res, 200, { ...status });
       return;
     }
@@ -46,13 +46,24 @@ export default async function handler(
     if (req.method === 'POST') {
       const body = await readJsonBody(req);
       const secretNumber = typeof body.secretNumber === 'string' ? body.secretNumber : '';
-      const status = await setAdminSecretCode(secretNumber, profile.fullName || user.email);
-      sendJson(res, 200, { ok: true, ...status });
+      const staffName = typeof body.staffName === 'string' ? body.staffName : '';
+      const staffId = typeof body.staffId === 'string' ? body.staffId : undefined;
+      const result = await createOrUpdateStaffCode({
+        secretNumber,
+        staffName,
+        staffId,
+        createdBy: profile.fullName || user.email,
+      });
+      sendJson(res, 200, { ok: true, ...result.status, created: result.created });
       return;
     }
 
     if (req.method === 'DELETE') {
-      const status = await revokeAdminSecretCode();
+      const urlObj = new URL(req.url || '/', 'http://localhost');
+      const queryId = urlObj.searchParams.get('id') || '';
+      const body = queryId ? {} : await readJsonBody(req).catch(() => ({} as Record<string, unknown>));
+      const bodyId = typeof body.id === 'string' ? body.id : '';
+      const status = await revokeStaffCode(queryId || bodyId || undefined);
       sendJson(res, 200, { ok: true, ...status });
       return;
     }
@@ -65,10 +76,13 @@ export default async function handler(
       return;
     }
     if (error instanceof SupabaseUpstreamError || isTimeoutOrUpstreamError(error)) {
-      sendJson(res, 504, { error: 'Supabase timed out. Please retry in a moment.', code: 'SUPABASE_TIMEOUT' });
+      sendJson(res, 504, {
+        error: 'Supabase timed out. Please retry in a moment.',
+        code: 'SUPABASE_TIMEOUT',
+      });
       return;
     }
     console.error('api/admin/secret-code failed:', error instanceof Error ? error.message : 'unknown');
-    sendJson(res, 500, { error: 'Unable to process Admin secret number request.' });
+    sendJson(res, 500, { error: 'Unable to process staff code request.' });
   }
 }
