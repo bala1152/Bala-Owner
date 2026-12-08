@@ -120,28 +120,65 @@ function mapNotificationRow(row: Record<string, unknown>): AppNotification {
 let managerProvisionState: {
   checked: boolean;
   provisioned: boolean;
+  profileLinked: boolean;
+  emailConfirmed: boolean;
+  accountActive: boolean;
+  passwordResetPerformed: boolean;
+  loginVerified: boolean;
+  managerRoleVerified: boolean;
+  previousIssue: string;
   reason?: string;
 } = {
   checked: false,
   provisioned: false,
+  profileLinked: false,
+  emailConfirmed: false,
+  accountActive: false,
+  passwordResetPerformed: false,
+  loginVerified: false,
+  managerRoleVerified: false,
+  previousIssue: 'unchecked',
 };
+
+let provisionInFlight: Promise<{ provisioned: boolean; skipped?: string }> | null = null;
 
 export function getManagerProvisionStatus(): {
   checked: boolean;
   provisioned: boolean;
+  profileLinked: boolean;
+  emailConfirmed: boolean;
+  accountActive: boolean;
+  passwordResetPerformed: boolean;
+  loginVerified: boolean;
+  managerRoleVerified: boolean;
+  previousIssue: string;
   managerEmail: string;
 } {
   return {
     checked: managerProvisionState.checked,
     provisioned: managerProvisionState.provisioned,
+    profileLinked: managerProvisionState.profileLinked,
+    emailConfirmed: managerProvisionState.emailConfirmed,
+    accountActive: managerProvisionState.accountActive,
+    passwordResetPerformed: managerProvisionState.passwordResetPerformed,
+    loginVerified: managerProvisionState.loginVerified,
+    managerRoleVerified: managerProvisionState.managerRoleVerified,
+    previousIssue: managerProvisionState.previousIssue,
     managerEmail: getInitialManagerEmail(),
   };
+}
+
+interface FoundAuthUser {
+  id: string;
+  email?: string;
+  emailConfirmedAt?: string | null;
+  bannedUntil?: string | null;
 }
 
 async function findAuthUserByEmail(
   adminClient: SupabaseClient,
   targetEmail: string,
-): Promise<{ id: string; email?: string } | null> {
+): Promise<FoundAuthUser | null> {
   const cleanTarget = normalizeEmail(targetEmail);
   let page = 1;
   const perPage = 200;
@@ -153,7 +190,12 @@ async function findAuthUserByEmail(
     const users = data?.users || [];
     const found = users.find((u) => normalizeEmail(u.email || '') === cleanTarget);
     if (found) {
-      return { id: found.id, email: found.email };
+      return {
+        id: found.id,
+        email: found.email,
+        emailConfirmedAt: found.email_confirmed_at ?? null,
+        bannedUntil: (found as { banned_until?: string | null }).banned_until ?? null,
+      };
     }
     if (users.length < perPage) break;
     page += 1;
@@ -161,12 +203,58 @@ async function findAuthUserByEmail(
   return null;
 }
 
+async function testPasswordSignIn(
+  email: string,
+  password: string,
+): Promise<{ ok: boolean; errorMessage?: string }> {
+  const testClient = createAnonSupabaseClient();
+  const { data, error } = await testClient.auth.signInWithPassword({
+    email,
+    password,
+  });
+  if (data.session) {
+    await testClient.auth.signOut().catch(() => undefined);
+  }
+  if (error || !data.user) {
+    return { ok: false, errorMessage: error?.message || 'sign_in_failed' };
+  }
+  return { ok: true };
+}
+
 /**
- * Idempotently provisions the initial authorized Manager account (thiruceotg285@gmail.com)
+ * Idempotently provisions and verifies the initial authorized Manager account (thiruceotg285@gmail.com)
  * reading INITIAL_MANAGER_PASSWORD strictly from server-side environment variables.
+ * If the existing Manager account has a mismatched password or unconfirmed email, updates it in-place
+ * using the Supabase Auth Admin API without changing the user ID or creating duplicates.
  * Never logs or returns passwords.
  */
-export async function ensureInitialManagerProvisioned(): Promise<{
+export async function ensureInitialManagerProvisioned(
+  forceRecheck = false,
+): Promise<{
+  provisioned: boolean;
+  skipped?: string;
+}> {
+  if (
+    !forceRecheck &&
+    managerProvisionState.checked &&
+    managerProvisionState.provisioned &&
+    managerProvisionState.profileLinked &&
+    managerProvisionState.loginVerified
+  ) {
+    return { provisioned: true };
+  }
+
+  if (provisionInFlight) {
+    return provisionInFlight;
+  }
+
+  provisionInFlight = runInitialManagerProvisioning().finally(() => {
+    provisionInFlight = null;
+  });
+  return provisionInFlight;
+}
+
+async function runInitialManagerProvisioning(): Promise<{
   provisioned: boolean;
   skipped?: string;
 }> {
@@ -176,8 +264,12 @@ export async function ensureInitialManagerProvisioned(): Promise<{
 
   if (!adminClient) {
     managerProvisionState = {
+      ...managerProvisionState,
       checked: true,
       provisioned: false,
+      profileLinked: false,
+      loginVerified: false,
+      previousIssue: 'service_role_missing',
       reason: 'SUPABASE_SERVICE_ROLE_KEY not configured',
     };
     return { provisioned: false, skipped: 'SUPABASE_SERVICE_ROLE_KEY not configured' };
@@ -185,12 +277,17 @@ export async function ensureInitialManagerProvisioned(): Promise<{
 
   try {
     let existingUser = await findAuthUserByEmail(adminClient, managerEmail);
+    let createdNew = false;
 
     if (!existingUser) {
       if (!managerPassword) {
         managerProvisionState = {
+          ...managerProvisionState,
           checked: true,
           provisioned: false,
+          profileLinked: false,
+          loginVerified: false,
+          previousIssue: 'password_env_missing',
           reason: 'INITIAL_MANAGER_PASSWORD not configured',
         };
         return { provisioned: false, skipped: 'INITIAL_MANAGER_PASSWORD not configured' };
@@ -213,39 +310,151 @@ export async function ensureInitialManagerProvisioned(): Promise<{
           throw createError || new Error('Failed to create initial Manager account.');
         }
       } else {
-        existingUser = { id: created.user.id, email: created.user.email };
+        createdNew = true;
+        existingUser = {
+          id: created.user.id,
+          email: created.user.email,
+          emailConfirmedAt: created.user.email_confirmed_at ?? new Date().toISOString(),
+          bannedUntil: null,
+        };
       }
     }
 
-    // Ensure profile row exists with Manager + Approved status
-    const nowIso = new Date().toISOString();
-    const { error: profileError } = await adminClient.from('profiles').upsert(
-      {
-        id: existingUser.id,
-        email: managerEmail,
-        display_name: 'Shop Manager',
-        full_name: 'Shop Manager',
-        role: 'Manager',
-        requested_role: 'Manager',
-        approval_status: 'Approved',
-        can_edit_customers: true,
-        can_edit_products: true,
-        can_cancel_bills: true,
-        approved_at: nowIso,
-        updated_at: nowIso,
-      },
-      { onConflict: 'id' },
+    // Ensure existing Manager account password, email confirmation, and active status match INITIAL_MANAGER_PASSWORD
+    let emailConfirmed = Boolean(existingUser.emailConfirmedAt);
+    const isBanned = Boolean(
+      existingUser.bannedUntil && Date.parse(existingUser.bannedUntil) > Date.now(),
     );
+    let accountActive = !isBanned;
+    let passwordResetPerformed = false;
+    let loginVerified = false;
+    let previousIssue = createdNew ? 'created_new_manager' : 'none';
 
-    if (profileError && !isMissingRbacSchemaError(profileError)) {
-      console.error('Initial Manager profile sync warning:', profileError.message);
+    if (managerPassword) {
+      const initialCheck = await testPasswordSignIn(managerEmail, managerPassword);
+      if (initialCheck.ok && emailConfirmed && accountActive) {
+        loginVerified = true;
+      } else {
+        const issues: string[] = [];
+        if (!emailConfirmed) issues.push('email_unconfirmed');
+        if (isBanned) issues.push('account_banned');
+        if (!initialCheck.ok) issues.push('password_mismatch');
+        previousIssue = issues.join(',') || 'credentials_sync_needed';
+
+        // Update EXISTING Auth user in-place (same user ID, no duplicate user created)
+        const { data: updatedAuth, error: updateAuthErr } =
+          await adminClient.auth.admin.updateUserById(existingUser.id, {
+            password: managerPassword,
+            email_confirm: true,
+            ban_duration: 'none',
+          });
+
+        if (updateAuthErr) {
+          console.error('Failed to sync initial Manager Auth credentials:', updateAuthErr.message);
+        } else {
+          passwordResetPerformed = true;
+          emailConfirmed = Boolean(updatedAuth.user?.email_confirmed_at || true);
+          accountActive = true;
+
+          // Re-verify real password sign-in after updating credentials
+          const postResetCheck = await testPasswordSignIn(managerEmail, managerPassword);
+          loginVerified = postResetCheck.ok;
+          if (!postResetCheck.ok) {
+            console.error(
+              'Manager post-reset login verification failed:',
+              postResetCheck.errorMessage,
+            );
+          }
+        }
+      }
+    } else {
+      previousIssue = 'password_env_missing';
     }
 
-    managerProvisionState = { checked: true, provisioned: true };
+    // Ensure profile row exists with Manager + Approved status (preserving existing full_name if customized)
+    const nowIso = new Date().toISOString();
+    const { data: existingProfile } = await adminClient
+      .from('profiles')
+      .select('id, full_name, display_name, approved_at')
+      .eq('id', existingUser.id)
+      .maybeSingle();
+
+    const preservedName =
+      String(existingProfile?.full_name || existingProfile?.display_name || '').trim() ||
+      'Shop Manager';
+
+    const { data: syncedProfile, error: profileError } = await adminClient
+      .from('profiles')
+      .upsert(
+        {
+          id: existingUser.id,
+          email: managerEmail,
+          display_name: preservedName,
+          full_name: preservedName,
+          role: 'Manager',
+          requested_role: 'Manager',
+          approval_status: 'Approved',
+          can_edit_customers: true,
+          can_edit_products: true,
+          can_cancel_bills: true,
+          approved_at: existingProfile?.approved_at || nowIso,
+          updated_at: nowIso,
+        },
+        { onConflict: 'id' },
+      )
+      .select('id, role, approval_status')
+      .maybeSingle();
+
+    if (profileError) {
+      if (!isMissingRbacSchemaError(profileError)) {
+        console.error('Initial Manager profile sync warning:', profileError.message);
+      }
+      managerProvisionState = {
+        checked: true,
+        provisioned: true,
+        profileLinked: false,
+        emailConfirmed,
+        accountActive,
+        passwordResetPerformed,
+        loginVerified,
+        managerRoleVerified: false,
+        previousIssue,
+        reason: 'profile_table_or_columns_missing',
+      };
+      return { provisioned: true, skipped: 'profile_table_or_columns_missing' };
+    }
+
+    const managerRoleVerified = Boolean(
+      syncedProfile &&
+        syncedProfile.role === 'Manager' &&
+        syncedProfile.approval_status === 'Approved',
+    );
+
+    managerProvisionState = {
+      checked: true,
+      provisioned: true,
+      profileLinked: true,
+      emailConfirmed,
+      accountActive,
+      passwordResetPerformed,
+      loginVerified,
+      managerRoleVerified,
+      previousIssue,
+    };
     return { provisioned: true };
   } catch (error) {
-    console.error('Initial Manager provisioning error:', error instanceof Error ? error.message : error);
-    managerProvisionState = { checked: true, provisioned: false };
+    console.error(
+      'Initial Manager provisioning error:',
+      error instanceof Error ? error.message : error,
+    );
+    managerProvisionState = {
+      ...managerProvisionState,
+      checked: true,
+      provisioned: false,
+      profileLinked: false,
+      loginVerified: false,
+      previousIssue: 'provisioning_error',
+    };
     return { provisioned: false, skipped: 'provisioning_error' };
   }
 }
@@ -437,7 +646,35 @@ export async function registerUserAccount(rawInput: {
   };
 }
 
-export async function getOrSyncUserProfile(user: AuthenticatedUser): Promise<UserProfile> {
+const PROFILE_CACHE_TTL_MS = 10_000;
+const PROFILE_CACHE_MAX = 500;
+const profileCache = new Map<string, { profile: UserProfile; expiresAt: number }>();
+
+function cacheProfile(profile: UserProfile): UserProfile {
+  if (profileCache.size >= PROFILE_CACHE_MAX) {
+    const oldestKey = profileCache.keys().next().value;
+    if (oldestKey) profileCache.delete(oldestKey);
+  }
+  profileCache.set(profile.id, { profile, expiresAt: Date.now() + PROFILE_CACHE_TTL_MS });
+  return profile;
+}
+
+export function invalidateCachedProfile(userId: string): void {
+  profileCache.delete(userId);
+}
+
+export async function getOrSyncUserProfile(
+  user: AuthenticatedUser,
+  options?: { bypassCache?: boolean },
+): Promise<UserProfile> {
+  if (!options?.bypassCache) {
+    const hit = profileCache.get(user.id);
+    if (hit && hit.expiresAt > Date.now()) {
+      return hit.profile;
+    }
+    if (hit) profileCache.delete(user.id);
+  }
+
   const adminClient = createAdminSupabaseClient();
   const client = adminClient || createUserScopedSupabaseClient(user.accessToken);
   const cleanEmail = normalizeEmail(user.email);
@@ -538,11 +775,11 @@ export async function getOrSyncUserProfile(user: AuthenticatedUser): Promise<Use
       .maybeSingle();
 
     if (promoted) {
-      return mapProfileRow(promoted as Record<string, unknown>);
+      return cacheProfile(mapProfileRow(promoted as Record<string, unknown>));
     }
   }
 
-  return mapProfileRow(existing as Record<string, unknown>);
+  return cacheProfile(mapProfileRow(existing as Record<string, unknown>));
 }
 
 export async function listRegistrationProfiles(
@@ -745,7 +982,9 @@ export async function reviewRegistrationProfile(
     console.error('Failed to notify employee:', notifErr.message);
   }
 
-  return mapProfileRow(updatedRow as Record<string, unknown>);
+  const mapped = mapProfileRow(updatedRow as Record<string, unknown>);
+  invalidateCachedProfile(mapped.id);
+  return mapped;
 }
 
 export async function listUserNotifications(

@@ -1,4 +1,3 @@
-import type { SupabaseClient } from '@supabase/supabase-js';
 import type {
   AppState,
   DiscountAdjustment,
@@ -42,21 +41,6 @@ function mapSupabaseErrorMessage(error: unknown, fallback: string): string {
   return fallback;
 }
 
-async function ensureUserProfile(client: SupabaseClient, user: AuthenticatedUser): Promise<void> {
-  const { error } = await client.from('profiles').upsert(
-    {
-      id: user.id,
-      email: user.email,
-      display_name: user.name || null,
-      updated_at: new Date().toISOString(),
-    },
-    { onConflict: 'id' },
-  );
-  if (error) {
-    console.error('Supabase profile sync warning:', error.message);
-  }
-}
-
 export async function saveUserWorkspace(accessToken: string, state: AppState): Promise<AppState> {
   const client = createUserScopedSupabaseClient(accessToken);
   const { error } = await client.rpc('save_user_workspace', {
@@ -78,13 +62,40 @@ export async function loadUserWorkspace(
   initialSeedOverride?: AppState | null,
 ): Promise<AppState> {
   const client = createUserScopedSupabaseClient(user.accessToken);
-  await ensureUserProfile(client, user);
 
-  const { data: settingsRow, error: settingsError } = await client
-    .from('shop_settings')
-    .select('*')
-    .eq('user_id', user.id)
-    .maybeSingle();
+  const [
+    settingsRes,
+    custRes,
+    prodRes,
+    invRes,
+    payRes,
+    jobRes,
+    quoteRes,
+    designRes,
+    expRes,
+    purchRes,
+    stockRes,
+    staffRes,
+    notifRes,
+    trashRes,
+  ] = await Promise.all([
+    client.from('shop_settings').select('*').eq('user_id', user.id).maybeSingle(),
+    client.from('customers').select('*').eq('user_id', user.id).order('sort_order').order('id'),
+    client.from('products').select('*').eq('user_id', user.id).order('sort_order').order('id'),
+    client.from('invoices').select('*').eq('user_id', user.id).order('no').order('id'),
+    client.from('payments').select('*').eq('user_id', user.id).order('id'),
+    client.from('job_orders').select('*').eq('user_id', user.id).order('id'),
+    client.from('quotations').select('*').eq('user_id', user.id).order('id'),
+    client.from('design_files').select('*').eq('user_id', user.id).order('id'),
+    client.from('expenses').select('*').eq('user_id', user.id).order('id'),
+    client.from('purchases').select('*').eq('user_id', user.id).order('id'),
+    client.from('stock_items').select('*').eq('user_id', user.id).order('sort_order').order('id'),
+    client.from('staff_members').select('*').eq('user_id', user.id).order('id'),
+    client.from('notifications').select('*').eq('user_id', user.id).order('id'),
+    client.from('trash_entries').select('*').eq('user_id', user.id).order('id'),
+  ]);
+
+  const { data: settingsRow, error: settingsError } = settingsRes;
 
   if (settingsError) {
     console.error('Supabase settings load failed:', settingsError);
@@ -108,36 +119,6 @@ export async function loadUserWorkspace(
     await saveUserWorkspace(user.accessToken, initialState);
     return initialState;
   }
-
-  const [
-    custRes,
-    prodRes,
-    invRes,
-    payRes,
-    jobRes,
-    quoteRes,
-    designRes,
-    expRes,
-    purchRes,
-    stockRes,
-    staffRes,
-    notifRes,
-    trashRes,
-  ] = await Promise.all([
-    client.from('customers').select('*').eq('user_id', user.id).order('sort_order').order('id'),
-    client.from('products').select('*').eq('user_id', user.id).order('sort_order').order('id'),
-    client.from('invoices').select('*').eq('user_id', user.id).order('no').order('id'),
-    client.from('payments').select('*').eq('user_id', user.id).order('id'),
-    client.from('job_orders').select('*').eq('user_id', user.id).order('id'),
-    client.from('quotations').select('*').eq('user_id', user.id).order('id'),
-    client.from('design_files').select('*').eq('user_id', user.id).order('id'),
-    client.from('expenses').select('*').eq('user_id', user.id).order('id'),
-    client.from('purchases').select('*').eq('user_id', user.id).order('id'),
-    client.from('stock_items').select('*').eq('user_id', user.id).order('sort_order').order('id'),
-    client.from('staff_members').select('*').eq('user_id', user.id).order('id'),
-    client.from('notifications').select('*').eq('user_id', user.id).order('id'),
-    client.from('trash_entries').select('*').eq('user_id', user.id).order('id'),
-  ]);
 
   const firstErr = [
     custRes.error,

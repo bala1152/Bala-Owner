@@ -1,4 +1,38 @@
+import crypto from 'node:crypto';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+
+let cachedAnonKey = '';
+let cachedAnonClient: SupabaseClient | null = null;
+let cachedAdminKey = '';
+let cachedAdminClient: SupabaseClient | null = null;
+
+interface VerifiedTokenEntry {
+  user: { id: string; email: string; name?: string };
+  expiresAt: number;
+}
+
+const TOKEN_CACHE_TTL_MS = 20_000;
+const TOKEN_CACHE_MAX = 500;
+const verifiedTokenCache = new Map<string, VerifiedTokenEntry>();
+
+function hashToken(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+function parseJwtExpMs(token: string): number | null {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as {
+      exp?: unknown;
+    };
+    return typeof payload.exp === 'number' && Number.isFinite(payload.exp)
+      ? payload.exp * 1000
+      : null;
+  } catch {
+    return null;
+  }
+}
 
 function getSupabaseServerConfig(): { url: string; anonKey: string; serviceRoleKey: string } {
   const url = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
@@ -51,12 +85,18 @@ export function createAnonSupabaseClient(): SupabaseClient {
   if (!url || !anonKey) {
     throw new Error('Supabase server environment variables are not configured.');
   }
-  return createClient(url, anonKey, {
+  const cacheKey = `${url}|${anonKey}`;
+  if (cachedAnonClient && cachedAnonKey === cacheKey) {
+    return cachedAnonClient;
+  }
+  cachedAnonKey = cacheKey;
+  cachedAnonClient = createClient(url, anonKey, {
     auth: {
       persistSession: false,
       autoRefreshToken: false,
     },
   });
+  return cachedAnonClient;
 }
 
 export function createUserScopedSupabaseClient(accessToken: string): SupabaseClient {
@@ -86,12 +126,18 @@ export function createAdminSupabaseClient(): SupabaseClient | null {
   if (!url || !serviceRoleKey) {
     return null;
   }
-  return createClient(url, serviceRoleKey, {
+  const cacheKey = `${url}|${serviceRoleKey}`;
+  if (cachedAdminClient && cachedAdminKey === cacheKey) {
+    return cachedAdminClient;
+  }
+  cachedAdminKey = cacheKey;
+  cachedAdminClient = createClient(url, serviceRoleKey, {
     auth: {
       persistSession: false,
       autoRefreshToken: false,
     },
   });
+  return cachedAdminClient;
 }
 
 export async function verifySupabaseAccessToken(accessToken: string): Promise<{
@@ -99,6 +145,16 @@ export async function verifySupabaseAccessToken(accessToken: string): Promise<{
   email: string;
   name?: string;
 } | null> {
+  const now = Date.now();
+  const tokenHash = hashToken(accessToken);
+  const cached = verifiedTokenCache.get(tokenHash);
+  if (cached && cached.expiresAt > now) {
+    return cached.user;
+  }
+  if (cached) {
+    verifiedTokenCache.delete(tokenHash);
+  }
+
   const authClient = createAnonSupabaseClient();
   const { data, error } = await authClient.auth.getUser(accessToken);
   if (error || !data.user) {
@@ -111,9 +167,23 @@ export async function verifySupabaseAccessToken(accessToken: string): Promise<{
       : typeof meta?.name === 'string'
         ? meta.name
         : undefined;
-  return {
+  const verified = {
     id: data.user.id,
     email: (data.user.email || '').trim().toLowerCase(),
     name: fullName,
   };
+
+  const jwtExp = parseJwtExpMs(accessToken);
+  const expiresAt = jwtExp
+    ? Math.min(now + TOKEN_CACHE_TTL_MS, jwtExp - 1000)
+    : now + TOKEN_CACHE_TTL_MS;
+  if (expiresAt > now) {
+    if (verifiedTokenCache.size >= TOKEN_CACHE_MAX) {
+      const oldestKey = verifiedTokenCache.keys().next().value;
+      if (oldestKey) verifiedTokenCache.delete(oldestKey);
+    }
+    verifiedTokenCache.set(tokenHash, { user: verified, expiresAt });
+  }
+
+  return verified;
 }

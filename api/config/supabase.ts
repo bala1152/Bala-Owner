@@ -15,6 +15,9 @@ export default function handler(req: IncomingMessage, res: ServerResponse): void
   }
 
   const cfg = getPublicSupabaseConfig();
+  if (cfg.configured) {
+    res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=600');
+  }
   sendJson(res, 200, {
     configured: cfg.configured,
     url: cfg.configured ? cfg.url : '',

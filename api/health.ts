@@ -14,6 +14,13 @@ export default function handler(_req: IncomingMessage, res: ServerResponse): voi
     supabaseAdminConfigured: supabase.adminConfigured,
     initialManagerPasswordConfigured: supabase.initialManagerPasswordConfigured,
     initialManagerProvisioned: manager.provisioned,
+    initialManagerProfileLinked: manager.profileLinked,
+    initialManagerEmailConfirmed: manager.emailConfirmed,
+    initialManagerAccountActive: manager.accountActive,
+    initialManagerPasswordReset: manager.passwordResetPerformed,
+    initialManagerLoginVerified: manager.loginVerified,
+    initialManagerRoleVerified: manager.managerRoleVerified,
+    initialManagerPreviousIssue: manager.previousIssue,
     cloudinaryConfigured: cloudinary.configured,
     cloudinaryFolder: cloudinary.rootFolder,
   });

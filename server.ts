@@ -76,6 +76,13 @@ async function startServer() {
       supabaseAdminConfigured: supabase.adminConfigured,
       initialManagerPasswordConfigured: supabase.initialManagerPasswordConfigured,
       initialManagerProvisioned: manager.provisioned,
+      initialManagerProfileLinked: manager.profileLinked,
+      initialManagerEmailConfirmed: manager.emailConfirmed,
+      initialManagerAccountActive: manager.accountActive,
+      initialManagerPasswordReset: manager.passwordResetPerformed,
+      initialManagerLoginVerified: manager.loginVerified,
+      initialManagerRoleVerified: manager.managerRoleVerified,
+      initialManagerPreviousIssue: manager.previousIssue,
       cloudinaryConfigured: cloudinary.configured,
       cloudinaryFolder: cloudinary.rootFolder,
     });
@@ -84,7 +91,10 @@ async function startServer() {
   // Public browser-safe Supabase config fallback (URL + anon/publishable key ONLY; never service role key)
   app.get('/api/config/supabase', (_req, res) => {
     const cfg = getPublicSupabaseConfig();
-    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader(
+      'Cache-Control',
+      cfg.configured ? 'public, max-age=300, stale-while-revalidate=600' : 'no-store',
+    );
     res.json({
       configured: cfg.configured,
       url: cfg.configured ? cfg.url : '',
@@ -99,7 +109,7 @@ async function startServer() {
       return;
     }
     try {
-      await ensureInitialManagerProvisioned();
+      void ensureInitialManagerProvisioned();
       const body =
         req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
       const result = await registerUserAccount({
@@ -124,25 +134,24 @@ async function startServer() {
   // Authenticated profile + access gate check (accessible to Pending/Rejected/Suspended so UI shows exact status)
   app.get('/api/auth/me', requireAuth, async (req: AuthRequest, res) => {
     try {
-      await ensureInitialManagerProvisioned();
-      const profile = await getOrSyncUserProfile(req.user!);
+      void ensureInitialManagerProvisioned();
+      const profile = await getOrSyncUserProfile(req.user!, { bypassCache: true });
       const gate = evaluateAccessGate(profile);
-      const { notifications, unreadCount } = await listUserNotifications(req.user!);
-      let pendingRequestsCount = 0;
+      const isMgr = isApprovedManagerProfile(profile);
 
-      if (isApprovedManagerProfile(profile)) {
-        const reg = await listRegistrationProfiles(req.user!, 'Pending');
-        pendingRequestsCount = reg.counts.pending;
-      }
+      const [notifRes, regRes] = await Promise.all([
+        listUserNotifications(req.user!),
+        isMgr ? listRegistrationProfiles(req.user!, 'Pending') : Promise.resolve(null),
+      ]);
 
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         profile,
         accessAllowed: gate.allowed,
         gateMessage: gate.message,
-        unreadNotifications: unreadCount,
-        pendingRequestsCount,
-        notifications,
+        unreadNotifications: notifRes.unreadCount,
+        pendingRequestsCount: regRes ? regRes.counts.pending : 0,
+        notifications: notifRes.notifications,
       });
     } catch (error) {
       if (error instanceof HttpError) {

@@ -27,30 +27,29 @@ export default async function handler(
   }
 
   try {
-    await ensureInitialManagerProvisioned();
+    void ensureInitialManagerProvisioned();
     const user = await verifyBearerHeader(req.headers.authorization);
     if (!user) {
       sendJson(res, 401, { error: 'Unauthorized: Please sign in to continue.' });
       return;
     }
 
-    const profile = await getOrSyncUserProfile(user);
+    const profile = await getOrSyncUserProfile(user, { bypassCache: true });
     const gate = evaluateAccessGate(profile);
-    const { notifications, unreadCount } = await listUserNotifications(user);
-    let pendingRequestsCount = 0;
+    const isMgr = isApprovedManagerProfile(profile);
 
-    if (isApprovedManagerProfile(profile)) {
-      const reg = await listRegistrationProfiles(user, 'Pending');
-      pendingRequestsCount = reg.counts.pending;
-    }
+    const [notifRes, regRes] = await Promise.all([
+      listUserNotifications(user),
+      isMgr ? listRegistrationProfiles(user, 'Pending') : Promise.resolve(null),
+    ]);
 
     sendJson(res, 200, {
       profile,
       accessAllowed: gate.allowed,
       gateMessage: gate.message,
-      unreadNotifications: unreadCount,
-      pendingRequestsCount,
-      notifications,
+      unreadNotifications: notifRes.unreadCount,
+      pendingRequestsCount: regRes ? regRes.counts.pending : 0,
+      notifications: notifRes.notifications,
     });
   } catch (error) {
     if (error instanceof HttpError) {

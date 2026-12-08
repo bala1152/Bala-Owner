@@ -1,19 +1,42 @@
 import type { Session, User } from '@supabase/supabase-js';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { ActionModals } from './components/ActionModals.tsx';
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { AuthOverlay, shouldClearUnrememberedSession } from './components/AuthOverlay.tsx';
-import { BillViewModal } from './components/BillViewModal.tsx';
 import { ConfirmModal } from './components/ConfirmModal.tsx';
 import { type ChartPeriod, OrderStatusCard, SalesOverviewCard } from './components/DashboardCharts.tsx';
 import { Icon, type IconName } from './components/Icon.tsx';
-import { type BillPrefill, NewBillPage } from './components/NewBillPage.tsx';
+import type { BillPrefill } from './components/NewBillPage.tsx';
 import { NotificationDropdown } from './components/NotificationDropdown.tsx';
-import { PrintPreviewModal } from './components/PrintPreviewModal.tsx';
-import { RegistrationRequestsPage } from './components/RegistrationRequestsPage.tsx';
-import { type ModalRequest, SecondaryPages } from './components/ShopPages.tsx';
-import { TotalBillsPage } from './components/TotalBillsPage.tsx';
-import { UpiPayModal } from './components/UpiPayModal.tsx';
+import type { ModalRequest } from './components/ShopPages.tsx';
 import { isSupabaseConfigured, supabase } from './lib/supabase.ts';
+
+const ActionModals = lazy(() =>
+  import('./components/ActionModals.tsx').then((m) => ({ default: m.ActionModals })),
+);
+const BillViewModal = lazy(() =>
+  import('./components/BillViewModal.tsx').then((m) => ({ default: m.BillViewModal })),
+);
+const NewBillPage = lazy(() =>
+  import('./components/NewBillPage.tsx').then((m) => ({ default: m.NewBillPage })),
+);
+const PrintPreviewModal = lazy(() =>
+  import('./components/PrintPreviewModal.tsx').then((m) => ({ default: m.PrintPreviewModal })),
+);
+const RegistrationRequestsPage = lazy(() =>
+  import('./components/RegistrationRequestsPage.tsx').then((m) => ({
+    default: m.RegistrationRequestsPage,
+  })),
+);
+const SecondaryPages = lazy(() =>
+  import('./components/ShopPages.tsx').then((m) => ({ default: m.SecondaryPages })),
+);
+const TotalBillsPage = lazy(() =>
+  import('./components/TotalBillsPage.tsx').then((m) => ({ default: m.TotalBillsPage })),
+);
+const UpiPayModal = lazy(() =>
+  import('./components/UpiPayModal.tsx').then((m) => ({ default: m.UpiPayModal })),
+);
+
+const CLOUD_SYNCED_UID_KEY = 'sakthi_cloud_synced_uid';
 import type { AppNotification, UserProfile } from './types/auth.ts';
 import type {
   AppSettings,
@@ -175,6 +198,8 @@ export default function App() {
   const [state, setState] = useState<AppState>(() => loadState());
   const latestStateRef = useRef<AppState>(state);
   const loadedUidRef = useRef<string | null>(null);
+  const profileInFlightRef = useRef<{ uid: string; promise: Promise<void> } | null>(null);
+  const workspaceInFlightRef = useRef<{ uid: string; promise: Promise<void> } | null>(null);
   const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
 
   const [authReady, setAuthReady] = useState(!supabase);
@@ -269,126 +294,184 @@ export default function App() {
   }, []);
 
   const loadCloudWorkspace = useCallback(async (session: Session) => {
-    setWorkspaceLoading(true);
-    setWorkspaceError('');
-    try {
-      let localMigrationSeed: AppState | null = null;
+    const uid = session.user.id;
+    if (workspaceInFlightRef.current?.uid === uid) {
+      return workspaceInFlightRef.current.promise;
+    }
+
+    const run = (async () => {
+      setWorkspaceLoading(true);
+      setWorkspaceError('');
       try {
-        if (localStorage.getItem(STORAGE_KEY)) {
-          const cached = loadState();
-          if (!cached.demo || cached.invoices.length > 0 || cached.customers.length > 0) {
-            localMigrationSeed = cached;
+        let alreadySyncedForUser = false;
+        try {
+          alreadySyncedForUser = localStorage.getItem(CLOUD_SYNCED_UID_KEY) === uid;
+        } catch {
+          alreadySyncedForUser = false;
+        }
+
+        let localMigrationSeed: AppState | null = null;
+        if (!alreadySyncedForUser) {
+          try {
+            if (localStorage.getItem(STORAGE_KEY)) {
+              const cached = loadState();
+              if (!cached.demo || cached.invoices.length > 0 || cached.customers.length > 0) {
+                localMigrationSeed = cached;
+              }
+            }
+          } catch {
+            localMigrationSeed = null;
           }
         }
-      } catch {
-        localMigrationSeed = null;
-      }
 
-      const resp = await fetch('/api/workspace', {
-        method: localMigrationSeed ? 'POST' : 'GET',
-        cache: 'no-store',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${session.access_token}`,
-        },
-        ...(localMigrationSeed
-          ? { body: JSON.stringify({ workspace: localMigrationSeed }) }
-          : {}),
-      });
-      const payload = (await resp.json().catch(() => ({}))) as {
-        workspace?: AppState;
-        error?: string;
-      };
-      if (!resp.ok || !payload.workspace) {
-        throw new Error(payload.error || 'Unable to load your workspace. Please try again.');
-      }
-
-      const synced = syncStaffSalaryNotifications(payload.workspace, today());
-      const finalState = synced.nextState;
-      saveState(finalState);
-      latestStateRef.current = finalState;
-      loadedUidRef.current = session.user.id;
-      setState(finalState);
-      setWorkspaceLoaded(true);
-
-      const localPinAuth = getAuth();
-      if (isAutostartMode() || !localPinAuth || isSessionActive()) {
-        if (!localPinAuth || isAutostartMode()) {
-          setSessionUser('admin');
-          setSessionActive(true);
+        const resp = await fetch('/api/workspace', {
+          method: localMigrationSeed ? 'POST' : 'GET',
+          cache: 'no-store',
+          headers: {
+            ...(localMigrationSeed ? { 'Content-Type': 'application/json' } : {}),
+            Authorization: `Bearer ${session.access_token}`,
+          },
+          ...(localMigrationSeed
+            ? { body: JSON.stringify({ workspace: localMigrationSeed }) }
+            : {}),
+        });
+        const payload = (await resp.json().catch(() => ({}))) as {
+          workspace?: AppState;
+          error?: string;
+        };
+        if (!resp.ok || !payload.workspace) {
+          throw new Error(payload.error || 'Unable to load your workspace. Please try again.');
         }
-        setCurUser(localPinAuth && !isAutostartMode() ? getSessionUser() : 'admin');
-        setAuthRecord(localPinAuth);
-        setAuthenticated(true);
-        setAuthModalOpen(false);
-      } else {
-        setAuthRecord(localPinAuth);
-        setAuthenticated(false);
-      }
 
-      if (synced.addedCount > 0) {
-        setSaveTick((t) => t + 1);
+        const synced = syncStaffSalaryNotifications(payload.workspace, today());
+        const finalState = synced.nextState;
+        saveState(finalState);
+        try {
+          localStorage.setItem(CLOUD_SYNCED_UID_KEY, uid);
+        } catch {
+          // ignore storage quota errors
+        }
+        latestStateRef.current = finalState;
+        loadedUidRef.current = uid;
+        setState(finalState);
+        setWorkspaceLoaded(true);
+
+        const localPinAuth = getAuth();
+        if (isAutostartMode() || !localPinAuth || isSessionActive()) {
+          if (!localPinAuth || isAutostartMode()) {
+            setSessionUser('admin');
+            setSessionActive(true);
+          }
+          setCurUser(localPinAuth && !isAutostartMode() ? getSessionUser() : 'admin');
+          setAuthRecord(localPinAuth);
+          setAuthenticated(true);
+          setAuthModalOpen(false);
+        } else {
+          setAuthRecord(localPinAuth);
+          setAuthenticated(false);
+        }
+
+        if (synced.addedCount > 0) {
+          setSaveTick((t) => t + 1);
+        }
+      } catch (error) {
+        loadedUidRef.current = null;
+        setWorkspaceLoaded(false);
+        setWorkspaceError(
+          error instanceof Error ? error.message : 'Unable to load your workspace. Please try again.',
+        );
+      } finally {
+        setWorkspaceLoading(false);
+        if (workspaceInFlightRef.current?.uid === uid) {
+          workspaceInFlightRef.current = null;
+        }
       }
-    } catch (error) {
-      loadedUidRef.current = null;
-      setWorkspaceLoaded(false);
-      setWorkspaceError(
-        error instanceof Error ? error.message : 'Unable to load your workspace. Please try again.',
-      );
-    } finally {
-      setWorkspaceLoading(false);
-    }
+    })();
+
+    workspaceInFlightRef.current = { uid, promise: run };
+    return run;
   }, []);
 
   const loadUserProfileAndGate = useCallback(
-    async (session: Session, opts?: { loadWorkspaceIfAllowed?: boolean }) => {
-      setProfileLoading(true);
-      setProfileError('');
-      try {
-        const resp = await fetch('/api/auth/me', {
-          cache: 'no-store',
-          headers: {
-            Authorization: `Bearer ${session.access_token}`,
-          },
-        });
-        const payload = (await resp.json().catch(() => ({}))) as {
-          profile?: UserProfile;
-          accessAllowed?: boolean;
-          unreadNotifications?: number;
-          pendingRequestsCount?: number;
-          notifications?: AppNotification[];
-          error?: string;
-        };
-        if (!resp.ok || !payload.profile) {
-          throw new Error(payload.error || 'Unable to verify your account status.');
-        }
-
-        setUserProfile(payload.profile);
-        setAppNotifications(Array.isArray(payload.notifications) ? payload.notifications : []);
-        setUnreadNotifCount(Number(payload.unreadNotifications) || 0);
-        setPendingRequestsCount(Number(payload.pendingRequestsCount) || 0);
-
-        if (payload.profile.role !== 'Manager') {
-          setPage((cur) => (ADMIN_PAGES.includes(cur) ? 'dashboard' : cur));
-        }
-
-        if (
-          payload.accessAllowed &&
-          opts?.loadWorkspaceIfAllowed !== false &&
-          loadedUidRef.current !== session.user.id
-        ) {
-          await loadCloudWorkspace(session);
-        } else if (!payload.accessAllowed) {
-          loadedUidRef.current = null;
-          setWorkspaceLoaded(false);
-        }
-      } catch (error) {
-        setProfileError(
-          error instanceof Error ? error.message : 'Unable to verify your account status.',
-        );
-      } finally {
-        setProfileLoading(false);
+    async (session: Session, opts?: { loadWorkspaceIfAllowed?: boolean; force?: boolean }) => {
+      const uid = session.user.id;
+      if (!opts?.force && profileInFlightRef.current?.uid === uid) {
+        return profileInFlightRef.current.promise;
       }
+
+      const run = (async () => {
+        setProfileLoading(true);
+        setProfileError('');
+        try {
+          const shouldLoadWorkspace =
+            opts?.loadWorkspaceIfAllowed !== false && loadedUidRef.current !== uid;
+
+          // If this user has already synced before on this browser, fetch workspace in parallel with /api/auth/me
+          let canSpeculativelyLoadWorkspace = false;
+          if (shouldLoadWorkspace) {
+            try {
+              canSpeculativelyLoadWorkspace = localStorage.getItem(CLOUD_SYNCED_UID_KEY) === uid;
+            } catch {
+              canSpeculativelyLoadWorkspace = false;
+            }
+          }
+
+          const workspacePromise = canSpeculativelyLoadWorkspace
+            ? loadCloudWorkspace(session).catch(() => undefined)
+            : null;
+
+          const resp = await fetch('/api/auth/me', {
+            cache: 'no-store',
+            headers: {
+              Authorization: `Bearer ${session.access_token}`,
+            },
+          });
+          const payload = (await resp.json().catch(() => ({}))) as {
+            profile?: UserProfile;
+            accessAllowed?: boolean;
+            unreadNotifications?: number;
+            pendingRequestsCount?: number;
+            notifications?: AppNotification[];
+            error?: string;
+          };
+          if (!resp.ok || !payload.profile) {
+            throw new Error(payload.error || 'Unable to verify your account status.');
+          }
+
+          setUserProfile(payload.profile);
+          setAppNotifications(Array.isArray(payload.notifications) ? payload.notifications : []);
+          setUnreadNotifCount(Number(payload.unreadNotifications) || 0);
+          setPendingRequestsCount(Number(payload.pendingRequestsCount) || 0);
+
+          if (payload.profile.role !== 'Manager') {
+            setPage((cur) => (ADMIN_PAGES.includes(cur) ? 'dashboard' : cur));
+          }
+
+          if (payload.accessAllowed && shouldLoadWorkspace) {
+            if (workspacePromise) {
+              await workspacePromise;
+            } else if (loadedUidRef.current !== uid) {
+              await loadCloudWorkspace(session);
+            }
+          } else if (!payload.accessAllowed) {
+            loadedUidRef.current = null;
+            setWorkspaceLoaded(false);
+            setWorkspaceError('');
+          }
+        } catch (error) {
+          setProfileError(
+            error instanceof Error ? error.message : 'Unable to verify your account status.',
+          );
+        } finally {
+          setProfileLoading(false);
+          if (profileInFlightRef.current?.uid === uid) {
+            profileInFlightRef.current = null;
+          }
+        }
+      })();
+
+      profileInFlightRef.current = { uid, promise: run };
+      return run;
     },
     [loadCloudWorkspace],
   );
@@ -480,6 +563,9 @@ export default function App() {
         setWorkspaceError('');
         return;
       }
+      if (event === 'TOKEN_REFRESHED' && loadedUidRef.current === session.user.id) {
+        return;
+      }
       void loadUserProfileAndGate(session, { loadWorkspaceIfAllowed: true });
     };
 
@@ -488,7 +574,7 @@ export default function App() {
         await client.auth.signOut().catch(() => undefined);
       }
       const { data } = await client.auth.getSession();
-      applySession(data.session ?? null);
+      applySession(data.session ?? null, 'BOOT');
     };
 
     void bootAuth();
@@ -496,6 +582,7 @@ export default function App() {
     const {
       data: { subscription },
     } = client.auth.onAuthStateChange((event, session) => {
+      if (event === 'INITIAL_SESSION') return;
       applySession(session ?? null, event);
     });
 
@@ -506,11 +593,14 @@ export default function App() {
   }, [loadUserProfileAndGate]);
 
   // Real-time Supabase subscriptions for notifications & account approval updates
+  const supabaseUserId = supabaseUser?.id ?? null;
+  const isApprovedMgr = isApprovedManagerProfile(userProfile);
+
   useEffect(() => {
-    if (!supabase || !supabaseUser) return;
+    if (!supabase || !supabaseUserId) return;
     const client = supabase;
-    const uid = supabaseUser.id;
-    const isMgr = isApprovedManagerProfile(userProfile);
+    const uid = supabaseUserId;
+    let mgrRefreshTimer: number | null = null;
 
     const channel = client
       .channel(`rbac-realtime-${uid}`)
@@ -545,13 +635,16 @@ export default function App() {
         () => {
           void client.auth.getSession().then(({ data }) => {
             if (data.session) {
-              void loadUserProfileAndGate(data.session, { loadWorkspaceIfAllowed: true });
+              void loadUserProfileAndGate(data.session, {
+                loadWorkspaceIfAllowed: true,
+                force: true,
+              });
             }
           });
         },
       );
 
-    if (isMgr) {
+    if (isApprovedMgr) {
       channel.on(
         'postgres_changes',
         {
@@ -561,20 +654,27 @@ export default function App() {
         },
         () => {
           setRegRealtimeTick((t) => t + 1);
-          void client.auth.getSession().then(({ data }) => {
-            if (data.session) {
-              void loadUserProfileAndGate(data.session, { loadWorkspaceIfAllowed: false });
-            }
-          });
+          if (mgrRefreshTimer) window.clearTimeout(mgrRefreshTimer);
+          mgrRefreshTimer = window.setTimeout(() => {
+            void client.auth.getSession().then(({ data }) => {
+              if (data.session) {
+                void loadUserProfileAndGate(data.session, {
+                  loadWorkspaceIfAllowed: false,
+                  force: true,
+                });
+              }
+            });
+          }, 350);
         },
       );
     }
 
     channel.subscribe();
     return () => {
+      if (mgrRefreshTimer) window.clearTimeout(mgrRefreshTimer);
       void client.removeChannel(channel);
     };
-  }, [loadUserProfileAndGate, refreshNotifications, showToast, supabaseUser, userProfile]);
+  }, [loadUserProfileAndGate, refreshNotifications, showToast, supabaseUserId, isApprovedMgr]);
 
   useEffect(() => {
     if (saveTick === 0 || !loadedUidRef.current || !supabase) return;
@@ -606,7 +706,7 @@ export default function App() {
           console.error('Workspace sync failed:', err);
           showToast(err instanceof Error ? err.message : 'Unable to sync your changes.');
         });
-    }, 250);
+    }, 700);
     return () => window.clearTimeout(timer);
   }, [saveTick, showToast]);
 
@@ -1942,6 +2042,13 @@ export default function App() {
               </>
             )}
 
+            <Suspense
+              fallback={
+                <div className="card" style={{ padding: '24px', textAlign: 'center', color: 'var(--mut)' }}>
+                  Loading...
+                </div>
+              }
+            >
             {page === 'newbill' && (
               <NewBillPage
                 prefill={prefill}
@@ -2338,10 +2445,12 @@ export default function App() {
                 onToast={(msg) => showToast(msg)}
               />
             )}
+            </Suspense>
           </div>
         </main>
       </div>
 
+      <Suspense fallback={null}>
       {/* Bill View Modal */}
       {viewInvoiceObj && (
         <BillViewModal
@@ -2555,6 +2664,7 @@ export default function App() {
           }}
         />
       )}
+      </Suspense>
 
       {/* Confirmation Modal */}
       {confirmDlg && (

@@ -98,11 +98,11 @@ export const TotalBillsPage: React.FC<TotalBillsPageProps> = ({
 
   const abortRef = useRef<AbortController | null>(null);
 
-  // Instant search for local mode; short debounce for Supabase API queries
+  // Instant search for local projection; debounce for Supabase API queries
   useEffect(() => {
     const timer = window.setTimeout(() => {
       setDebouncedQuery(searchInput);
-    }, 180);
+    }, 220);
     return () => window.clearTimeout(timer);
   }, [searchInput]);
 
@@ -199,30 +199,36 @@ export const TotalBillsPage: React.FC<TotalBillsPageProps> = ({
     };
   }, [supabaseUser, fetchFromSupabase, syncVersion, reloadTick]);
 
-  // Live Supabase Realtime updates when signed in
+  // Live Supabase Realtime updates when signed in (debounced to avoid multi-row save bursts)
+  const supabaseUserId = supabaseUser?.id ?? null;
   useEffect(() => {
-    if (!supabaseUser || !supabase) return;
+    if (!supabaseUserId || !supabase) return;
     const client = supabase;
+    let reloadTimer: number | null = null;
     const channel = client
-      .channel(`total-bills-${supabaseUser.id}`)
+      .channel(`total-bills-${supabaseUserId}`)
       .on(
         'postgres_changes',
         {
           event: '*',
           schema: 'public',
           table: 'invoices',
-          filter: `user_id=eq.${supabaseUser.id}`,
+          filter: `user_id=eq.${supabaseUserId}`,
         },
         () => {
-          setReloadTick((t) => t + 1);
+          if (reloadTimer) window.clearTimeout(reloadTimer);
+          reloadTimer = window.setTimeout(() => {
+            setReloadTick((t) => t + 1);
+          }, 400);
         },
       )
       .subscribe();
 
     return () => {
+      if (reloadTimer) window.clearTimeout(reloadTimer);
       void client.removeChannel(channel);
     };
-  }, [supabaseUser]);
+  }, [supabaseUserId]);
 
   const localResult = useMemo(
     () =>
@@ -243,8 +249,10 @@ export const TotalBillsPage: React.FC<TotalBillsPageProps> = ({
     [invoices, customers, searchInput, datePreset, dateFrom, dateTo, paymentMethod, statusFilter, page, pageSize],
   );
 
-  // Use Supabase server result when signed in and loaded; show instant local projection while typing/offline
-  const activeResult = supabaseUser && remoteResult && !errorMsg ? remoteResult : localResult;
+  // Use Supabase server result when signed in and settled; show 0ms local projection while typing/offline
+  const isTypingQuery = searchInput !== debouncedQuery;
+  const activeResult =
+    supabaseUser && remoteResult && !errorMsg && !isTypingQuery ? remoteResult : localResult;
   const { bills, total, totalPages, summary } = activeResult;
   const currentPage = Math.min(totalPages, Math.max(1, page));
   const startIndex = total === 0 ? 0 : (currentPage - 1) * pageSize + 1;

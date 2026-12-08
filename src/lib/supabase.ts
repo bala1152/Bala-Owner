@@ -52,7 +52,7 @@ export async function ensureSupabaseReady(): Promise<boolean> {
     try {
       const resp = await fetch('/api/config/supabase', {
         method: 'GET',
-        cache: 'no-store',
+        cache: 'default',
         signal: controller.signal,
       });
       if (!resp.ok) return false;
