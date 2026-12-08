@@ -9,6 +9,7 @@ import {
   handleCloudinaryDelete,
   handleCloudinarySign,
 } from './api/_cloudinary.ts';
+import { cancelUserBill, fetchUserTotalBills } from './src/lib/supabase-bills.ts';
 import { getSupabaseServerStatus } from './src/lib/supabase-server.ts';
 import {
   loadUserWorkspace,
@@ -86,6 +87,51 @@ async function startServer() {
       console.error('PUT /api/workspace failed:', error);
       res.status(500).json({
         error: error instanceof Error ? error.message : 'Failed to save workspace.',
+      });
+    }
+  });
+
+  app.get('/api/bills', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const q = req.query;
+      const result = await fetchUserTotalBills(req.user!, {
+        q: typeof q.q === 'string' ? q.q : '',
+        datePreset: typeof q.datePreset === 'string' ? q.datePreset : 'all',
+        dateFrom: typeof q.dateFrom === 'string' ? q.dateFrom : undefined,
+        dateTo: typeof q.dateTo === 'string' ? q.dateTo : undefined,
+        paymentMethod: typeof q.paymentMethod === 'string' ? q.paymentMethod : 'all',
+        status: typeof q.status === 'string' ? q.status : 'all',
+        page: Number(q.page || 1),
+        pageSize: Number(q.pageSize || 15),
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(result);
+    } catch (error) {
+      console.error('GET /api/bills failed:', error);
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Failed to load bills.',
+      });
+    }
+  });
+
+  app.patch('/api/bills', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const body =
+        req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const invoiceCode = typeof body.invoiceCode === 'string' ? body.invoiceCode : '';
+      const cancelledBy = typeof body.cancelledBy === 'string' ? body.cancelledBy : '';
+      const reason = typeof body.reason === 'string' ? body.reason : undefined;
+      if (!invoiceCode.trim()) {
+        res.status(400).json({ error: 'Invoice number is required.' });
+        return;
+      }
+      const updated = await cancelUserBill(req.user!, invoiceCode, cancelledBy, reason);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, ...updated });
+    } catch (error) {
+      console.error('PATCH /api/bills failed:', error);
+      res.status(500).json({
+        error: error instanceof Error ? error.message : 'Failed to cancel bill.',
       });
     }
   });

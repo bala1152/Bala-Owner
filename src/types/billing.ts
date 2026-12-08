@@ -12,6 +12,8 @@ export type JobStage =
 
 export type QuoteStatus = 'Draft' | 'Sent' | 'Approved' | 'Rejected';
 
+export type BillStatus = 'Completed' | 'Cancelled';
+
 export interface InvoiceItem {
   name: string;
   width: number;
@@ -47,6 +49,10 @@ export interface Invoice {
   paid: number;
   balance: number;
   method: string;
+  status?: BillStatus;
+  cancelledAt?: string;
+  cancelledBy?: string;
+  cancelReason?: string;
   edited?: string;
   discAdj?: DiscountAdjustment[];
 }

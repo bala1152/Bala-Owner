@@ -9,6 +9,7 @@ import { Icon, type IconName } from './components/Icon.tsx';
 import { type BillPrefill, NewBillPage } from './components/NewBillPage.tsx';
 import { PrintPreviewModal } from './components/PrintPreviewModal.tsx';
 import { type ModalRequest, SecondaryPages } from './components/ShopPages.tsx';
+import { TotalBillsPage } from './components/TotalBillsPage.tsx';
 import { UpiPayModal } from './components/UpiPayModal.tsx';
 import { supabase } from './lib/supabase.ts';
 import type {
@@ -83,6 +84,7 @@ const NAV: NavGroup[] = [
       { id: 'invoices', label: 'Invoice History' },
     ],
   },
+  { id: 'totalbills', label: 'Total Bills', icon: 'bill' },
   { id: 'quotations', label: 'Quotations', icon: 'quote' },
   { id: 'jobs', label: 'Job Orders', icon: 'job' },
   { id: 'customers', label: 'Customers', icon: 'cust' },
@@ -125,6 +127,7 @@ const PAGE_TO_PATH: Record<string, string> = {
   dashboard: '/',
   newbill: '/new-bill',
   invoices: '/invoices',
+  totalbills: '/total-bills',
   quotations: '/quotations',
   jobs: '/jobs',
   customers: '/customers',
@@ -176,6 +179,7 @@ export default function App() {
   const [workspaceError, setWorkspaceError] = useState('');
   const [workspaceLoaded, setWorkspaceLoaded] = useState(false);
   const [saveTick, setSaveTick] = useState(0);
+  const [syncVersion, setSyncVersion] = useState(0);
 
   const [authRecord, setAuthRecord] = useState(() => getAuth());
   const [authenticated, setAuthenticated] = useState<boolean>(() => {
@@ -207,7 +211,10 @@ export default function App() {
 
   const [prefill, setPrefill] = useState<BillPrefill | null>(null);
   const [viewInvId, setViewInvId] = useState<string | null>(null);
+  const [viewInvSnapshot, setViewInvSnapshot] = useState<Invoice | null>(null);
   const [printInvId, setPrintInvId] = useState<string | null>(null);
+  const [printInvSnapshot, setPrintInvSnapshot] = useState<Invoice | null>(null);
+  const [printOptions, setPrintOptions] = useState<{ autoPrint?: boolean; pdfMode?: boolean }>({});
   const [upiPayInvId, setUpiPayInvId] = useState<string | null>(null);
   const [actionModal, setActionModal] = useState<ModalRequest | null>(null);
   const [confirmDlg, setConfirmDlg] = useState<{
@@ -394,6 +401,7 @@ export default function App() {
             const errBody = (await resp.json().catch(() => ({}))) as { error?: string };
             throw new Error(errBody.error || 'Unable to sync your changes.');
           }
+          setSyncVersion((v) => v + 1);
         })
         .catch((err) => {
           console.error('Workspace sync failed:', err);
@@ -448,8 +456,11 @@ export default function App() {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setPrintInvId(null);
+        setPrintInvSnapshot(null);
+        setPrintOptions({});
         setUpiPayInvId(null);
         setViewInvId(null);
+        setViewInvSnapshot(null);
         setActionModal(null);
         setConfirmDlg(null);
       }
@@ -770,6 +781,7 @@ export default function App() {
         paid: adv,
         balance: bal,
         method: payload.method,
+        status: 'Completed',
       };
 
       const nextPayments = [...prev.payments];
@@ -832,9 +844,78 @@ export default function App() {
     setPage('invoices');
     showToast(`${payload.editId ? 'Invoice updated' : 'Invoice saved'}: ${savedId}`);
     if (payload.printAfter) {
-      setTimeout(() => setPrintInvId(savedId), 100);
+      setTimeout(() => {
+        setPrintInvSnapshot(null);
+        setPrintOptions({});
+        setPrintInvId(savedId);
+      }, 100);
     }
   };
+
+  const handleCancelBill = useCallback(
+    async (invoiceId: string, reason?: string): Promise<boolean> => {
+      if (!canEdit) {
+        showToast('Admin or Edit access required to cancel bills');
+        return false;
+      }
+      const cancelledAt = new Date().toISOString();
+
+      if (supabaseUser && supabase) {
+        try {
+          const { data } = await supabase.auth.getSession();
+          const token = data.session?.access_token;
+          if (!token) {
+            showToast('Session expired. Please sign in again.');
+            return false;
+          }
+          const resp = await fetch('/api/bills', {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              invoiceCode: invoiceId,
+              cancelledBy: who,
+              reason,
+            }),
+          });
+          const body = (await resp.json().catch(() => ({}))) as { error?: string };
+          if (!resp.ok) {
+            showToast(body.error || 'Unable to cancel bill in Supabase.');
+            return false;
+          }
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : 'Unable to cancel bill.');
+          return false;
+        }
+      }
+
+      commitState((prev) => {
+        const nextInvoices = prev.invoices.map((inv) =>
+          inv.id === invoiceId
+            ? {
+                ...inv,
+                status: 'Cancelled' as const,
+                cancelledAt,
+                cancelledBy: who,
+                cancelReason: reason,
+              }
+            : inv,
+        );
+        return appendNotification(
+          { ...prev, invoices: nextInvoices },
+          `${who}${isAdmin ? ' (Admin)' : ''} cancelled bill ${invoiceId}${
+            reason ? ` · Reason: ${reason}` : ''
+          }`,
+        );
+      });
+      setSyncVersion((v) => v + 1);
+      showToast(`Bill ${invoiceId} marked as Cancelled`);
+      return true;
+    },
+    [appendNotification, canEdit, commitState, isAdmin, showToast, supabaseUser, who],
+  );
 
   const openWaLink = (inv: Invoice) => {
     const m = `${state.settings.shop}\nInvoice ${inv.id} (${inv.date})\nTotal: ${money(
@@ -926,8 +1007,12 @@ export default function App() {
     return res.slice(0, 12);
   })();
 
-  const viewInvoiceObj = viewInvId ? state.invoices.find((i) => i.id === viewInvId) || null : null;
-  const printInvoiceObj = printInvId ? state.invoices.find((i) => i.id === printInvId) || null : null;
+  const viewInvoiceObj = viewInvId
+    ? state.invoices.find((i) => i.id === viewInvId) || viewInvSnapshot
+    : null;
+  const printInvoiceObj = printInvId
+    ? state.invoices.find((i) => i.id === printInvId) || printInvSnapshot
+    : null;
   const upiInvoiceObj = upiPayInvId ? state.invoices.find((i) => i.id === upiPayInvId) || null : null;
 
   const hr = new Date().getHours();
@@ -1533,7 +1618,40 @@ export default function App() {
               />
             )}
 
-            {page !== 'dashboard' && page !== 'newbill' && (
+            {page === 'totalbills' && (
+              <TotalBillsPage
+                invoices={state.invoices}
+                customers={state.customers}
+                supabaseUser={supabaseUser}
+                syncVersion={syncVersion}
+                canCancel={canEdit}
+                onNewBill={() => go('newbill')}
+                onViewBill={(inv) => {
+                  setViewInvSnapshot(inv);
+                  setViewInvId(inv.id);
+                }}
+                onPrintBill={(inv) => {
+                  setPrintInvSnapshot(inv);
+                  setPrintOptions({});
+                  setPrintInvId(inv.id);
+                }}
+                onDownloadPdf={(inv) => {
+                  setPrintInvSnapshot(inv);
+                  setPrintOptions({ pdfMode: true });
+                  setPrintInvId(inv.id);
+                }}
+                onReprintBill={(inv) => {
+                  setPrintInvSnapshot(inv);
+                  setPrintOptions({ autoPrint: true });
+                  setPrintInvId(inv.id);
+                }}
+                onCancelBill={handleCancelBill}
+                onOpenSignIn={() => setAuthModalOpen(true)}
+                onToast={(msg) => showToast(msg)}
+              />
+            )}
+
+            {page !== 'dashboard' && page !== 'newbill' && page !== 'totalbills' && (
               <SecondaryPages
                 page={page}
                 state={state}
@@ -1880,15 +1998,23 @@ export default function App() {
           payments={state.payments}
           jobs={state.jobs}
           staff={state.staff}
-          onClose={() => setViewInvId(null)}
-          onPrint={(id) => setPrintInvId(id)}
+          onClose={() => {
+            setViewInvId(null);
+            setViewInvSnapshot(null);
+          }}
+          onPrint={(id) => {
+            setPrintInvSnapshot(viewInvoiceObj.id === id ? viewInvoiceObj : null);
+            setPrintOptions({});
+            setPrintInvId(id);
+          }}
           onWhatsApp={(id) => {
-            const inv = state.invoices.find((x) => x.id === id);
+            const inv = state.invoices.find((x) => x.id === id) || viewInvoiceObj;
             if (inv) openWaLink(inv);
           }}
           onPayClick={(invoiceId) => setUpiPayInvId(invoiceId)}
           onOpenReceivePayment={(id) => {
             setViewInvId(null);
+            setViewInvSnapshot(null);
             setActionModal({ type: 'payment', invoiceId: id });
           }}
         />
@@ -1897,10 +2023,13 @@ export default function App() {
       {/* Print Preview Modal */}
       {printInvoiceObj && (
         <PrintPreviewModal
+          key={`${printInvoiceObj.id}-${printOptions.autoPrint ? 'ap' : ''}-${printOptions.pdfMode ? 'pdf' : ''}`}
           invoice={printInvoiceObj}
           settings={state.settings}
           jobs={state.jobs}
           printSize={(state.settings.printSize as PrintSize) || 'a4'}
+          autoPrint={Boolean(printOptions.autoPrint)}
+          pdfMode={Boolean(printOptions.pdfMode)}
           onChangeSize={(sz) =>
             commitState((prev) => ({
               ...prev,
@@ -1908,11 +2037,16 @@ export default function App() {
             }))
           }
           onWhatsApp={(id) => {
-            const inv = state.invoices.find((x) => x.id === id);
+            const inv = state.invoices.find((x) => x.id === id) || printInvoiceObj;
             if (inv) openWaLink(inv);
           }}
-          onClose={() => setPrintInvId(null)}
+          onClose={() => {
+            setPrintInvId(null);
+            setPrintInvSnapshot(null);
+            setPrintOptions({});
+          }}
           onPayClick={(invoiceId) => setUpiPayInvId(invoiceId)}
+          onToast={(msg) => showToast(msg)}
         />
       )}
 

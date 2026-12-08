@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useCallback, useEffect, useRef } from 'react';
 import type { AppSettings, Invoice, JobOrder, PrintSize } from '../types/billing.ts';
 import { advOf, fmtD, inWords, money } from '../utils/billing.ts';
 import { getOptimizedCloudinaryUrl } from '../utils/cloudinary.ts';
@@ -12,10 +12,13 @@ interface PrintPreviewModalProps {
   settings: AppSettings;
   jobs: JobOrder[];
   printSize: PrintSize;
+  autoPrint?: boolean;
+  pdfMode?: boolean;
   onChangeSize: (sz: PrintSize) => void;
   onWhatsApp: (id: string) => void;
   onClose: () => void;
   onPayClick: (invoiceId: string, upiUri: string) => void;
+  onToast?: (msg: string) => void;
 }
 
 export const PrintPreviewModal: React.FC<PrintPreviewModalProps> = ({
@@ -23,17 +26,51 @@ export const PrintPreviewModal: React.FC<PrintPreviewModalProps> = ({
   settings,
   jobs,
   printSize,
+  autoPrint = false,
+  pdfMode = false,
   onChangeSize,
   onWhatsApp,
   onClose,
   onPayClick,
+  onToast,
 }) => {
+  const isCancelled = invoice.status === 'Cancelled';
   const paid = !hasBalanceDue(invoice.balance);
   const job = jobs.find((j) => j.invoice === invoice.id);
   const dash = '—';
   const ad = String(settings.address || '').replace(/ - /g, ' – ');
   const shopLogo =
     getOptimizedCloudinaryUrl(settings.logoUrl, { width: 420, crop: 'limit' }) || ASSET_IMAGES.logo;
+  const didAutoPrintRef = useRef(false);
+
+  const triggerPrint = useCallback(
+    (asPdf = false) => {
+      const prevTitle = document.title;
+      document.title = `Invoice-${invoice.id}`;
+      if (asPdf) {
+        onToast?.(`Choose "Save as PDF" in the print dialog to download Invoice-${invoice.id}.pdf`);
+      }
+      const restoreTitle = () => {
+        document.title = prevTitle;
+        window.removeEventListener('afterprint', restoreTitle);
+      };
+      window.addEventListener('afterprint', restoreTitle);
+      window.setTimeout(() => {
+        window.print();
+        window.setTimeout(restoreTitle, 1500);
+      }, 60);
+    },
+    [invoice.id, onToast],
+  );
+
+  useEffect(() => {
+    if ((!autoPrint && !pdfMode) || didAutoPrintRef.current) return;
+    didAutoPrintRef.current = true;
+    const timer = window.setTimeout(() => {
+      triggerPrint(pdfMode);
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [autoPrint, pdfMode, triggerPrint]);
 
   const pageCss = `@page{size:${printSize === 'a4' ? 'A4' : printSize === 'a5' ? 'A5' : '80mm auto'};margin:${printSize === 't80' ? '2mm' : '0'}}`;
 
@@ -56,7 +93,10 @@ export const PrintPreviewModal: React.FC<PrintPreviewModalProps> = ({
           <button type="button" className="btn" onClick={() => onWhatsApp(invoice.id)}>
             WhatsApp
           </button>
-          <button type="button" className="btn p" onClick={() => window.print()}>
+          <button type="button" className="btn" onClick={() => triggerPrint(true)}>
+            <Icon name="download" inline /> Download PDF
+          </button>
+          <button type="button" className="btn p" onClick={() => triggerPrint(false)}>
             <Icon name="print" inline /> Print
           </button>
           <button type="button" className="btn" onClick={onClose}>
@@ -133,8 +173,14 @@ export const PrintPreviewModal: React.FC<PrintPreviewModalProps> = ({
                 <b>{money(invoice.balance)}</b>
               </div>
 
-              {/* Dynamic UPI QR ONLY on Balance Due bills */}
-              {!paid && (
+              {isCancelled && (
+                <div className="c" style={{ margin: '6px 0', fontWeight: 700, color: '#c41e3a' }}>
+                  *** CANCELLED BILL ***
+                </div>
+              )}
+
+              {/* Dynamic UPI QR ONLY on active Balance Due bills */}
+              {!isCancelled && !paid && (
                 <UpiQrCard
                   invoice={invoice}
                   settings={settings}
@@ -188,7 +234,10 @@ export const PrintPreviewModal: React.FC<PrintPreviewModalProps> = ({
         <button type="button" className="btn" onClick={() => onWhatsApp(invoice.id)}>
           WhatsApp
         </button>
-        <button type="button" className="btn p" onClick={() => window.print()}>
+        <button type="button" className="btn" onClick={() => triggerPrint(true)}>
+          <Icon name="download" inline /> Download PDF
+        </button>
+        <button type="button" className="btn p" onClick={() => triggerPrint(false)}>
           <Icon name="print" inline /> Print
         </button>
         <button type="button" className="btn" onClick={onClose}>
@@ -295,8 +344,8 @@ export const PrintPreviewModal: React.FC<PrintPreviewModalProps> = ({
                       <div className="words">
                         <i>Amount in Words:</i>
                         <b>{inWords(invoice.total)} Rupees Only</b>
-                        <span className={`stamp ${paid ? '' : 'due'}`}>
-                          {paid ? 'PAID' : 'BALANCE DUE'}
+                        <span className={`stamp ${!isCancelled && paid ? '' : 'due'}`}>
+                          {isCancelled ? 'CANCELLED' : paid ? 'PAID' : 'BALANCE DUE'}
                         </span>
                       </div>
                       <div className="tt">
@@ -334,8 +383,8 @@ export const PrintPreviewModal: React.FC<PrintPreviewModalProps> = ({
                     </div>
 
                     <div className="ft">
-                      {/* Sakthi digital UPI QR shown ONLY on Balance Due bills (left side) */}
-                      {!paid && (
+                      {/* Sakthi digital UPI QR shown ONLY on active Balance Due bills (left side) */}
+                      {!isCancelled && !paid && (
                         <UpiQrCard
                           invoice={invoice}
                           settings={settings}

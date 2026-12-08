@@ -80,11 +80,17 @@ CREATE TABLE IF NOT EXISTS public.invoices (
   paid double precision NOT NULL DEFAULT 0,
   balance double precision NOT NULL DEFAULT 0,
   method text NOT NULL DEFAULT 'Cash',
+  status text NOT NULL DEFAULT 'Completed' CHECK (status IN ('Completed', 'Cancelled')),
+  cancelled_at text,
+  cancelled_by text,
+  cancel_reason text,
   edited text,
   disc_adj jsonb,
   CONSTRAINT invoices_user_code_unique UNIQUE (user_id, invoice_code)
 );
 CREATE INDEX IF NOT EXISTS invoices_user_idx ON public.invoices(user_id, no, id);
+CREATE INDEX IF NOT EXISTS invoices_user_date_no_idx ON public.invoices(user_id, date DESC, no DESC);
+CREATE INDEX IF NOT EXISTS invoices_user_status_idx ON public.invoices(user_id, status);
 
 -- 6. Payments
 CREATE TABLE IF NOT EXISTS public.payments (
@@ -445,7 +451,8 @@ BEGIN
   DELETE FROM public.invoices WHERE user_id = v_uid;
   INSERT INTO public.invoices (
     user_id, invoice_code, no, date, ts, delivery, customer, phone, address,
-    items, subtotal, discount, charges, total, advance, paid, balance, method, edited, disc_adj
+    items, subtotal, discount, charges, total, advance, paid, balance, method,
+    status, cancelled_at, cancelled_by, cancel_reason, edited, disc_adj
   )
   SELECT
     v_uid,
@@ -466,6 +473,10 @@ BEGIN
     COALESCE((elem.val ->> 'paid')::double precision, 0),
     COALESCE((elem.val ->> 'balance')::double precision, 0),
     COALESCE(NULLIF(elem.val ->> 'method', ''), 'Cash'),
+    CASE WHEN elem.val ->> 'status' = 'Cancelled' THEN 'Cancelled' ELSE 'Completed' END,
+    NULLIF(elem.val ->> 'cancelledAt', ''),
+    NULLIF(elem.val ->> 'cancelledBy', ''),
+    NULLIF(elem.val ->> 'cancelReason', ''),
     NULLIF(elem.val ->> 'edited', ''),
     CASE WHEN elem.val ? 'discAdj' THEN elem.val -> 'discAdj' ELSE NULL END
   FROM jsonb_array_elements(COALESCE(p_workspace -> 'invoices', '[]'::jsonb)) AS elem(val);

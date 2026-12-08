@@ -211,7 +211,7 @@ export function periodRange(p: 'Daily' | 'Weekly' | 'Monthly' | 'Yearly') {
 
 export function rangeStats(S: AppState, a: string, b: string) {
   const inR = (x: string) => x >= a && x <= b;
-  const inv = S.invoices.filter((i) => inR(i.date));
+  const inv = S.invoices.filter((i) => inR(i.date) && i.status !== 'Cancelled');
   const sales = sum(inv, (i) => i.total);
   const col = sum(
     S.payments.filter((p) => inR(p.date)),

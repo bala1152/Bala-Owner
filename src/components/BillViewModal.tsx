@@ -36,7 +36,15 @@ export const BillViewModal: React.FC<BillViewModalProps> = ({
   const adv = ai >= 0 ? ps[ai] : null;
   const later = ps.filter((_, k) => k !== ai);
   const job = jobs.find((j) => j.invoice === invoice.id);
-  const isDue = hasBalanceDue(invoice.balance);
+  const isCancelled = invoice.status === 'Cancelled';
+  const isDue = !isCancelled && hasBalanceDue(invoice.balance);
+  const paymentStatusLabel = isCancelled
+    ? 'Cancelled'
+    : hasBalanceDue(invoice.balance)
+      ? invoice.paid > 0
+        ? 'Partial / Due'
+        : 'Pending'
+      : 'Paid';
 
   const byLabel = (n?: string) => {
     if (!n) return '-';
@@ -54,11 +62,25 @@ export const BillViewModal: React.FC<BillViewModalProps> = ({
     >
       <div className="md">
         <div className="mh">
-          <span>Bill View – {invoice.id}</span>
+          <span className="flex items-center gap-2 flex-wrap">
+            <span>Bill View – {invoice.id}</span>
+            <span className={`bd ${isCancelled ? 'r' : 'g'}`}>
+              {isCancelled ? 'Cancelled' : 'Completed'}
+            </span>
+          </span>
           <button type="button" onClick={onClose} aria-label="Close Bill View">
             <Icon name="x" inline />
           </button>
         </div>
+
+        {isCancelled && (
+          <div className="mb-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+            <b>Bill Cancelled</b>
+            {invoice.cancelledBy ? ` by ${byLabel(invoice.cancelledBy)}` : ''}
+            {invoice.cancelledAt ? ` on ${fmtD(invoice.cancelledAt.slice(0, 10))}` : ''}
+            {invoice.cancelReason ? ` · Reason: ${invoice.cancelReason}` : ''}
+          </div>
+        )}
 
         <div className="grid grid-cols-1 gap-x-4 gap-y-1.5 text-sm mb-3 sm:grid-cols-2">
           <div>
@@ -72,6 +94,20 @@ export const BillViewModal: React.FC<BillViewModalProps> = ({
           </div>
           <div>
             <b>Delivery:</b> {invoice.delivery ? fmtD(invoice.delivery) : '-'}
+          </div>
+          {invoice.address && (
+            <div className="sm:col-span-2">
+              <b>Address:</b> {invoice.address}
+            </div>
+          )}
+          <div>
+            <b>Payment Method:</b> {invoice.method || '-'}
+          </div>
+          <div>
+            <b>Payment Status:</b>{' '}
+            <span className={`bd ${isCancelled ? 'r' : isDue ? 'o' : 'g'}`}>
+              {paymentStatusLabel}
+            </span>
           </div>
           {job && (
             <div>
@@ -87,6 +123,7 @@ export const BillViewModal: React.FC<BillViewModalProps> = ({
                 <th>Item</th>
                 <th>Size (ft)</th>
                 <th>Qty</th>
+                <th>Rate</th>
                 <th>Amount</th>
               </tr>
             </thead>
@@ -96,6 +133,7 @@ export const BillViewModal: React.FC<BillViewModalProps> = ({
                   <td>{x.name}</td>
                   <td>{x.width && x.height ? `${x.width} × ${x.height}` : '—'}</td>
                   <td>{x.qty}</td>
+                  <td>{money(x.rate)}</td>
                   <td>{money(x.amount)}</td>
                 </tr>
               ))}
@@ -104,7 +142,7 @@ export const BillViewModal: React.FC<BillViewModalProps> = ({
         </div>
 
         <div className="mt-3 flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
-          {/* Dynamic Balance Due QR ONLY when balance > 0 */}
+          {/* Dynamic Balance Due QR ONLY when active bill has balance > 0 */}
           {isDue && (
             <div className="flex justify-center sm:justify-start">
               <UpiQrCard
@@ -204,7 +242,10 @@ export const BillViewModal: React.FC<BillViewModalProps> = ({
           </div>
           <div className="tot">
             <span>Balance Due</span>
-            <b style={{ color: isDue ? '#d6204a' : '#14873f' }} data-testid="bill-view-balance">
+            <b
+              style={{ color: isCancelled ? '#64748b' : isDue ? '#d6204a' : '#14873f' }}
+              data-testid="bill-view-balance"
+            >
               {money(invoice.balance)}
             </b>
           </div>
