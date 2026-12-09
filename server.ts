@@ -183,10 +183,10 @@ async function startServer() {
   });
 
   // Manager-only Staff Login Codes (used on Admin Login tab)
-  app.get('/api/admin/secret-code', requireManager, async (_req, res) => {
+  app.get('/api/admin/secret-code', requireManager, async (req: AuthRequest, res) => {
     res.setHeader('Cache-Control', 'no-store');
     try {
-      const status = await getStaffCodesStatus();
+      const status = await getStaffCodesStatus(req.user?.id);
       res.json(status);
     } catch (error) {
       if (error instanceof HttpError) {
@@ -214,6 +214,7 @@ async function startServer() {
         staffName,
         staffId,
         createdBy: req.profile?.fullName || req.user?.email || 'Manager',
+        managerUserId: req.user?.id,
       });
       res.json({ ok: true, ...result.status, created: result.created });
     } catch (error) {
@@ -229,14 +230,14 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/admin/secret-code', requireManager, async (req, res) => {
+  app.delete('/api/admin/secret-code', requireManager, async (req: AuthRequest, res) => {
     res.setHeader('Cache-Control', 'no-store');
     try {
       const queryId = typeof req.query.id === 'string' ? req.query.id : '';
       const body =
         req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
       const bodyId = typeof body.id === 'string' ? body.id : '';
-      const status = await revokeStaffCode(queryId || bodyId || undefined);
+      const status = await revokeStaffCode(queryId || bodyId || undefined, req.user?.id);
       res.json({ ok: true, ...status });
     } catch (error) {
       if (error instanceof HttpError) {

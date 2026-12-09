@@ -38,7 +38,7 @@ export default async function handler(
     }
 
     if (req.method === 'GET') {
-      const status = await getStaffCodesStatus();
+      const status = await getStaffCodesStatus(user.id);
       sendJson(res, 200, { ...status });
       return;
     }
@@ -53,6 +53,7 @@ export default async function handler(
         staffName,
         staffId,
         createdBy: profile.fullName || user.email,
+        managerUserId: user.id,
       });
       sendJson(res, 200, { ok: true, ...result.status, created: result.created });
       return;
@@ -63,7 +64,7 @@ export default async function handler(
       const queryId = urlObj.searchParams.get('id') || '';
       const body = queryId ? {} : await readJsonBody(req).catch(() => ({} as Record<string, unknown>));
       const bodyId = typeof body.id === 'string' ? body.id : '';
-      const status = await revokeStaffCode(queryId || bodyId || undefined);
+      const status = await revokeStaffCode(queryId || bodyId || undefined, user.id);
       sendJson(res, 200, { ok: true, ...status });
       return;
     }
